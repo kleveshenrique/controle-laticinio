@@ -22,6 +22,7 @@ export default async function Ordem({ params }: { params: { id: string } }) {
       createdBy: { select: { name: true } },
       reviewedBy: { select: { name: true } },
       rejections: { orderBy: { createdAt: "asc" }, include: { user: { select: { name: true } }, canceledBy: { select: { name: true } } } },
+      notas: { orderBy: { createdAt: "asc" }, include: { user: { select: { name: true } } } },
       quotes: {
         orderBy: { createdAt: "asc" },
         include: {

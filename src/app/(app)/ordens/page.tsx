@@ -6,6 +6,7 @@ import { AbaAcao, AcoesContasProvider } from "@/components/AcoesContas";
 import { AcoesOrdem, CancelarAprovacaoCotacao } from "@/components/AcoesOrdem";
 import { EditarExcluirOrdem } from "@/components/EditarExcluirOrdem";
 import { ExcluirOrdemCancelada } from "@/components/ExcluirOrdemCancelada";
+import { EstornarCancelamentoOrdem } from "@/components/EstornarCancelamentoOrdem";
 import { historicoOrdem, Selo, STATUS_ORDEM, type StatusOrdem } from "@/lib/ordens";
 import { Observacoes } from "@/components/Observacoes";
 import { SecoesAprovacaoOrdens } from "@/components/SecoesAprovacaoOrdens";
@@ -31,6 +32,7 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
       createdBy: { select: { name: true } },
       reviewedBy: { select: { name: true } },
       rejections: { orderBy: { createdAt: "asc" }, include: { user: { select: { name: true } }, canceledBy: { select: { name: true } } } },
+      notas: { orderBy: { createdAt: "asc" }, include: { user: { select: { name: true } } } },
       quotes: { select: { id: true, status: true, amount: true, approvedAt: true, approvedBy: { select: { name: true } }, supplier: { select: { name: true } } } },
       accounts: { where: { status: "PAGA" }, select: { id: true } },
     },
@@ -184,8 +186,12 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
                         <AcoesOrdem id={o.id} code={o.code} aprovar={false} desfazerRejeicao compacto />
                       ) : o.status === "APROVADA" ? (
                         <Link href={`/ordens/${o.id}`} className="btn px-2 py-0.5 text-xs">Cotações</Link>
-                      ) : o.status === "CANCELADA" && (admin || o.createdById === user.id) ? (
-                        <ExcluirOrdemCancelada id={o.id} code={o.code} descricao={o.description} />
+                      ) : o.status === "CANCELADA" ? (
+                        <>
+                          {/* Estornar: controlado pelo perfil (permissão "Estornar cancelamentos"). */}
+                          {can(user, "ESTORNAR") && <EstornarCancelamentoOrdem id={o.id} code={o.code} descricao={o.description} />}
+                          {(admin || o.createdById === user.id) && <ExcluirOrdemCancelada id={o.id} code={o.code} descricao={o.description} />}
+                        </>
                       ) : null}
                       {o.status === "CONCLUIDA" ? (
                         aprovada && can(user, "APROVAR") && (admin || o.createdById !== user.id) && (

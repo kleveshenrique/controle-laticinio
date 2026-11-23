@@ -1,4 +1,4 @@
-export const PERMISSIONS = ["LANCAR", "APROVAR", "PAGAR", "CAIXA", "ADMIN"] as const;
+export const PERMISSIONS = ["LANCAR", "APROVAR", "PAGAR", "CAIXA", "ESTORNAR", "ADMIN"] as const;
 export type PermissionName = (typeof PERMISSIONS)[number];
 
 export const PERMISSION_LABEL: Record<PermissionName, string> = {
@@ -6,5 +6,6 @@ export const PERMISSION_LABEL: Record<PermissionName, string> = {
   APROVAR: "Validar e autorizar",
   PAGAR: "Pagar e dar baixa no caixa",
   CAIXA: "Gerir caixa (entradas/saídas)",
+  ESTORNAR: "Estornar cancelamentos (contas e ordens de compra)",
   ADMIN: "Administrador (usuários)",
 };

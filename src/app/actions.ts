@@ -12,7 +12,7 @@ import { run } from "@/lib/action";
 import { UserError } from "@/lib/errors";
 import { PERMISSIONS, type PermissionName } from "@/lib/permissions";
 import { TODAS_TELAS } from "@/lib/telas";
-import { brl, dateBR, ehPix, lerParcelas, parseMoney, type AlteracaoConta, type ParcelaConta } from "@/lib/format";
+import { brl, dateBR, dateTimeBR, ehPix, lerParcelas, parseMoney, type AlteracaoConta, type ParcelaConta } from "@/lib/format";
 import { MAX_ANEXOS, MAX_PDF_BYTES, MAX_PDF_MB, podeAnexar, TIPOS_ANEXO, type TipoAnexo } from "@/lib/anexos";
 import { comPdfsNoS3, copiarPdf, enviarAvatar, excluirPdfs, removerPdfs, type TipoAvatar } from "@/lib/storage";
 import { documentoValido, soDigitos, telefoneValido, UFS, type TipoPessoa } from "@/lib/documentos";
@@ -356,6 +356,51 @@ export async function excluirAprovada(formData: FormData) {
     const apagados = [acc.attachments.length ? "boleto" : "", notasApagadas ? "nota fiscal" : ""].filter(Boolean);
     return `Conta #${acc.code} excluída${apagados.length ? ` (${apagados.join(" e ")} apagado${apagados.length > 1 ? "s" : ""})` : ""}.` +
       (ultima && acc.parcelamentoId ? " Era a última parcela da conta." : "");
+  });
+}
+
+/**
+ * Estorna o cancelamento de uma conta (Contas → Canceladas): ela sempre volta a aguardar aprovação
+ * (a aprovação/rejeição anterior é desfeita, mas a aprovação e o cancelamento ficam como observações no balão "Obs").
+ * Boleto/nota apagados na exclusão não voltam.
+ * Conta de ordem de compra só pode ser estornada aqui se a ordem estiver concluída (senão, estorne pela ordem).
+ * Só com a permissão "Estornar cancelamentos" (ou administrador).
+ */
+export async function estornarCancelamentoConta(formData: FormData) {
+  const volta = "/contas?status=CANCELADA";
+  await run(volta, volta, async () => {
+    const user = await requirePermission("ESTORNAR");
+    const acc = await prisma.account.findUnique({
+      where: { id: String(formData.get("id")) },
+      include: { purchaseOrder: { select: { code: true, status: true } } },
+    });
+    if (!acc) throw new UserError("Conta não encontrada.");
+    if (acc.status !== "CANCELADA") throw new UserError(`Conta #${acc.code} não está cancelada.`);
+    if (acc.purchaseOrder && acc.purchaseOrder.status !== "CONCLUIDA")
+      throw new UserError(
+        `Conta #${acc.code} é da ordem de compra #${acc.purchaseOrder.code}, que não está concluída; ` +
+          (acc.purchaseOrder.status === "CANCELADA"
+            ? "estorne o cancelamento pela ordem de compra."
+            : "a conta não pode voltar (será gerada de novo quando uma cotação for aprovada)."),
+      );
+
+    // O que será desfeito vira observação (com o autor e a data originais), para não sumir do histórico.
+    // (As rejeições já ficam guardadas no histórico de rejeições.)
+    const notas: { userId: string; createdAt?: Date; text: string }[] = [];
+    if (acc.reviewedById && acc.reviewedAt && !acc.rejectionReason) notas.push({ userId: acc.reviewedById, createdAt: acc.reviewedAt, text: "Aprovada." });
+    if (acc.canceledAt)
+      notas.push({ userId: acc.canceledById ?? user.id, createdAt: acc.canceledAt, text: `Cancelada.${acc.cancelReason ? ` Motivo: ${acc.cancelReason}` : ""}` });
+    notas.push({ userId: user.id, text: "Cancelamento estornado. Voltou para aguardando aprovação." });
+
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.account.updateMany({
+        where: { id: acc.id, status: "CANCELADA" },
+        data: { status: "PENDENTE", reviewedById: null, reviewedAt: null, rejectionReason: null, canceledById: null, canceledAt: null, cancelReason: null },
+      });
+      if (!res.count) throw new UserError(`Conta #${acc.code} foi alterada por outra pessoa. Tente novamente.`);
+      await tx.accountNote.createMany({ data: notas.map((n) => ({ ...n, accountId: acc.id })) });
+    });
+    return `Cancelamento estornado: conta #${acc.code} voltou para aguardando aprovação.`;
   });
 }
 
@@ -1502,6 +1547,49 @@ export async function excluirOrdemCompra(formData: FormData) {
       canceladas = contas.count;
     });
     return `Ordem de compra #${oc.code} excluída${canceladas ? ` e ${canceladas} conta(s) a pagar cancelada(s)` : ""}.`;
+  });
+}
+
+/**
+ * Estorna o cancelamento de uma ordem de compra (aba Canceladas): ela sempre volta a aguardar aprovação.
+ * A aprovação da ordem e a cotação aprovada são desfeitas (as cotações voltam a "Em análise"), mas ficam registradas
+ * como observações no histórico, junto com o cancelamento e o estorno. Rejeição em aberto fica marcada como cancelada.
+ * Contas geradas por ela continuam canceladas (serão geradas de novo ao aprovar uma cotação).
+ * Só com a permissão "Estornar cancelamentos" (ou administrador).
+ */
+export async function estornarCancelamentoOrdem(formData: FormData) {
+  const id = String(formData.get("id") ?? "");
+  const volta = "/ordens?status=CANCELADA";
+  await run(volta, volta, async () => {
+    const user = await requirePermission("ESTORNAR");
+    const oc = await prisma.purchaseOrder.findUnique({
+      where: { id },
+      include: { quotes: { where: { status: "APROVADA" }, include: { supplier: { select: { name: true } } } } },
+    });
+    if (!oc) throw new UserError("Ordem de compra não encontrada.");
+    if (oc.status !== "CANCELADA") throw new UserError(`Ordem de compra #${oc.code} não está cancelada.`);
+
+    // O que será desfeito vira observação (com o autor e a data originais), para não sumir do histórico.
+    const notas: { userId: string; createdAt?: Date; text: string }[] = [];
+    if (oc.reviewedById && oc.reviewedAt && !oc.rejectionReason) notas.push({ userId: oc.reviewedById, createdAt: oc.reviewedAt, text: "Ordem aprovada." });
+    for (const q of oc.quotes)
+      if (q.approvedById && q.approvedAt) notas.push({ userId: q.approvedById, createdAt: q.approvedAt, text: `Cotação aprovada: ${q.supplier.name} · ${brl(q.amount)}.` });
+    notas.push({
+      userId: user.id,
+      text: `Cancelamento estornado${oc.canceledAt ? ` (ordem cancelada em ${dateTimeBR(oc.canceledAt)})` : ""}. Voltou para aguardando aprovação.`,
+    });
+
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.purchaseOrder.updateMany({
+        where: { id, status: "CANCELADA" },
+        data: { status: "PENDENTE", reviewedById: null, reviewedAt: null, rejectionReason: null, canceledAt: null },
+      });
+      if (!res.count) throw new UserError(`Ordem de compra #${oc.code} foi alterada por outra pessoa. Tente novamente.`);
+      await tx.quote.updateMany({ where: { purchaseOrderId: id, status: { in: ["APROVADA", "DESCARTADA"] } }, data: { status: "PENDENTE", approvedById: null, approvedAt: null } });
+      await tx.purchaseOrderRejection.updateMany({ where: { purchaseOrderId: id, canceledAt: null }, data: { canceledById: user.id, canceledAt: new Date() } });
+      await tx.purchaseOrderNote.createMany({ data: notas.map((n) => ({ ...n, purchaseOrderId: id })) });
+    });
+    return `Cancelamento estornado: ordem de compra #${oc.code} voltou para aguardando aprovação.`;
   });
 }
 

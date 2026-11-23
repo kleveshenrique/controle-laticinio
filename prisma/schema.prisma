@@ -14,6 +14,7 @@ enum Permission {
   APROVAR
   PAGAR
   CAIXA
+  ESTORNAR
   ADMIN
 }
 
@@ -81,6 +82,7 @@ model User {
   quotesApproved          Quote[]                  @relation("QuoteApprovedBy")
   orderRejections         PurchaseOrderRejection[] @relation("OrderRejectedBy")
   orderRejectionsCanceled PurchaseOrderRejection[] @relation("OrderRejectionCanceledBy")
+  orderNotes              PurchaseOrderNote[]
 }
 
 enum PersonType {
@@ -209,6 +211,7 @@ model PurchaseOrder {
   quotes     Quote[]
   accounts   Account[]
   rejections PurchaseOrderRejection[]
+  notas      PurchaseOrderNote[]
 
   @@index([status])
 }
@@ -362,4 +365,18 @@ model PurchaseOrderRejection {
   canceledBy    User?         @relation("OrderRejectionCanceledBy", fields: [canceledById], references: [id])
 
   @@index([purchaseOrderId])
+}
+
+/// Observações do histórico da ordem de compra (ex.: o que foi desfeito ao estornar o cancelamento).
+model PurchaseOrderNote {
+  id              String   @id @default(cuid())
+  purchaseOrderId String
+  userId          String
+  text            String
+  createdAt       DateTime @default(now())
+
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  user          User          @relation(fields: [userId], references: [id])
+
+  @@index([purchaseOrderId, createdAt])
 }

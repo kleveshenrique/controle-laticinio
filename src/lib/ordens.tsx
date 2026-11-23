@@ -24,6 +24,7 @@ type OrdemHistorico = {
   reviewedBy: { name: string } | null;
   canceledAt: Date | null;
   rejections: { id: string; createdAt: Date; reason: string; user: { name: string }; canceledAt: Date | null; canceledBy: { name: string } | null }[];
+  notas: { id: string; createdAt: Date; text: string; user: { name: string } }[];
   quotes: { id: string; status: string; approvedAt: Date | null; approvedBy: { name: string } | null; supplier: { name: string } }[];
 };
 
@@ -60,5 +61,6 @@ export function historicoOrdem(o: OrdemHistorico) {
   const n = o.rejections.length;
   // Quantidade de rejeições (inclusive as canceladas) no botão "Obs".
   const rotuloObs = n ? `${n} ${n > 1 ? "rejeições" : "rejeição"}` : undefined;
-  return { rejeicoes: o.rejections, eventos, rotuloObs };
+  // Observações do histórico (ex.: o que foi desfeito ao estornar o cancelamento).
+  return { rejeicoes: o.rejections, eventos, rotuloObs, extras: o.notas };
 }

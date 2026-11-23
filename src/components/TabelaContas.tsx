@@ -10,10 +10,10 @@ import { Anexos } from "@/components/Anexos";
 import { GerenciarAnexos } from "@/components/GerenciarAnexos";
 import { EditarConta } from "@/components/EditarConta";
 import { ExcluirAprovada } from "@/components/ExcluirAprovada";
-import { cancelar } from "@/app/actions";
+import { cancelar, estornarCancelamentoConta } from "@/app/actions";
 import { AcoesAprovacao } from "@/components/AcoesAprovacao";
 import { BotaoAcaoConta } from "@/components/AcoesContas";
-import { IconeCancelar } from "@/components/Icones";
+import { IconeCancelar, IconeEstornar } from "@/components/Icones";
 
 type Usuario = { id: string; permissions: string[] };
 
@@ -177,6 +177,11 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                         </BotaoAcaoConta>
                       )}
                     </div>
+                  )}
+                  {a.status === "CANCELADA" && can(user, "ESTORNAR") && (
+                    <BotaoAcaoConta id={a.id} chave={`estornar-${a.id}`} acao={estornarCancelamentoConta} className="btn btn-icon" title="Estornar cancelamento">
+                      <IconeEstornar />
+                    </BotaoAcaoConta>
                   )}
                   </div>
                 </td>

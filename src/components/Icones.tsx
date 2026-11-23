@@ -19,6 +19,9 @@ export const IconeRejeitar = (p: P) => <Svg {...p}><path d="M18 6 6 18" /><path 
 /** Cancelar a conta */
 export const IconeCancelar = (p: P) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="m5.6 5.6 12.8 12.8" /></Svg>;
 
+/** Estornar / desfazer (seta de voltar) */
+export const IconeEstornar = (p: P) => <Svg {...p}><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></Svg>;
+
 /** Excluir (lixeira) */
 export const IconeExcluir = (p: P) => (
   <Svg {...p}><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /></Svg>
