@@ -395,7 +395,7 @@ export async function estornarCancelamentoConta(formData: FormData) {
     await prisma.$transaction(async (tx) => {
       const res = await tx.account.updateMany({
         where: { id: acc.id, status: "CANCELADA" },
-        data: { status: "PENDENTE", reviewedById: null, reviewedAt: null, rejectionReason: null, canceledById: null, canceledAt: null, cancelReason: null },
+        data: { status: "PENDENTE", reviewedById: null, reviewedAt: null, rejectionReason: null, sentToPaymentById: null, sentToPaymentAt: null, canceledById: null, canceledAt: null, cancelReason: null },
       });
       if (!res.count) throw new UserError(`Conta #${acc.code} foi alterada por outra pessoa. Tente novamente.`);
       await tx.accountNote.createMany({ data: notas.map((n) => ({ ...n, accountId: acc.id })) });
@@ -748,7 +748,7 @@ export async function rejeitar(formData: FormData) {
       const now = new Date();
       const res = await tx.account.updateMany({
         where: { ...where, id: { in: alvo.map((a) => a.id) } },
-        data: { status: "REJEITADA", reviewedById: user.id, reviewedAt: now, rejectionReason: motivo },
+        data: { status: "REJEITADA", reviewedById: user.id, reviewedAt: now, rejectionReason: motivo, sentToPaymentById: null, sentToPaymentAt: null },
       });
       if (res.count !== alvo.length) throw new UserError("Algumas contas foram alteradas por outra pessoa. Tente novamente.");
       await tx.rejection.createMany({
@@ -758,6 +758,27 @@ export async function rejeitar(formData: FormData) {
     });
     if (!count) throw new UserError("Selecione ao menos uma conta.");
     return `${count} conta(s) rejeitada(s).`;
+  });
+}
+
+/**
+ * Envia contas aprovadas para pagamento: só depois disso elas ficam "Aprovada, a pagar" e aparecem em Pagamentos.
+ * Mesma permissão de editar conta aprovada: quem lança, quem aprova ou o administrador.
+ */
+export async function enviarParaPagamento(formData: FormData) {
+  const volta = telaAprovacao(formData, "/contas?status=APROVADA", "voltaTela");
+  await run(volta, volta, async () => {
+    const user = await requireUser();
+    if (!can(user, "ADMIN") && !can(user, "LANCAR") && !can(user, "APROVAR"))
+      throw new UserError("Você não tem permissão para enviar contas para pagamento.");
+    const selecionadas = [...ids(formData), ...(formData.get("id") ? [String(formData.get("id"))] : [])];
+    if (!selecionadas.length) throw new UserError("Selecione ao menos uma conta.");
+    const res = await prisma.account.updateMany({
+      where: { id: { in: selecionadas }, status: "APROVADA", sentToPaymentAt: null },
+      data: { sentToPaymentById: user.id, sentToPaymentAt: new Date() },
+    });
+    if (!res.count) throw new UserError("A conta não está aguardando envio para pagamento (pode já ter sido enviada).");
+    return res.count > 1 ? `${res.count} contas enviadas para pagamento.` : "Conta enviada para pagamento.";
   });
 }
 
@@ -781,6 +802,7 @@ export async function pagar(formData: FormData) {
         const accounts = await tx.account.findMany({ where: { id: { in: selected } }, orderBy: { dueDate: "asc" } });
         for (const acc of accounts) {
           if (acc.status !== "APROVADA") throw new UserError(`Conta #${acc.code} não está aprovada para pagamento.`);
+          if (!acc.sentToPaymentAt) throw new UserError(`Conta #${acc.code} ainda não foi enviada para pagamento.`);
           if (acc.reviewedById === user.id && !can(user, "ADMIN"))
             throw new UserError(`Você aprovou a conta #${acc.code}; outra pessoa precisa pagá-la.`);
 
@@ -1094,7 +1116,7 @@ export async function adicionarObservacao(formData: FormData) {
 
 /* ---------- ordens de compra e cotações ---------- */
 // Fluxo: ordem de compra (quem lança) → aprovação da ordem (quem aprova) → cotações (quem lança)
-// → aprovação de uma cotação (quem aprova) → a cotação vira conta(s) já aprovada(s) em Pagamentos.
+// → aprovação de uma cotação (quem aprova) → a cotação vira conta(s) já aprovada(s) → "Enviar para pagamento" → Pagamentos.
 
 const ordemSchema = z.object({
   description: z.string().trim().min(2, "Informe a descrição.").max(300, "Descrição: no máximo 300 caracteres."),
@@ -1322,7 +1344,7 @@ export async function excluirCotacao(formData: FormData) {
 
 /**
  * Aprova uma cotação: a ordem é concluída, as demais cotações são descartadas e a cotação vira conta(s) já aprovada(s)
- * (uma por parcela), que vão direto para Pagamentos. A proposta é copiada para cada conta como "Pedido".
+ * (uma por parcela), que aguardam o "Enviar para pagamento". A proposta é copiada para cada conta como "Pedido".
  */
 export async function aprovarCotacao(formData: FormData) {
   const quote = await prisma.quote.findUnique({
@@ -1396,7 +1418,7 @@ export async function aprovarCotacao(formData: FormData) {
       await removerPdfs(copias);
       throw e;
     }
-    return `Cotação aprovada: ordem de compra #${oc.code} concluída e ${n > 1 ? `${n} contas enviadas` : "conta enviada"} para pagamento.`;
+    return `Cotação aprovada: ordem de compra #${oc.code} concluída e ${n > 1 ? `${n} contas aprovadas` : "conta aprovada"}. Use "Enviar para pagamento" para liberar o pagamento.`;
   });
 }
 

@@ -18,7 +18,7 @@ export default async function Pagamentos({ searchParams }: { searchParams: { err
   const hoje = todayISO();
   const [contas, caixas, recentes] = await Promise.all([
     prisma.account.findMany({
-      where: { status: "APROVADA" },
+      where: { status: "APROVADA", sentToPaymentAt: { not: null } },
       orderBy: [{ dueDate: "asc" }, { code: "asc" }],
       include: { supplier: true, paymentMethod: { select: { name: true } }, createdBy: { select: { name: true } }, reviewedBy: true, extraNotes: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, edits: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, rejections: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, attachments: { select: { id: true, kind: true, fileName: true }, orderBy: { createdAt: "asc" } } },
     }),
@@ -36,7 +36,7 @@ export default async function Pagamentos({ searchParams }: { searchParams: { err
     <div className="space-y-8">
       <section>
         <h1 className="mb-1 text-lg font-semibold">Pagamentos</h1>
-        <p className="mb-4 text-sm text-muted">Clique em "Pagar" na conta aprovada e escolha o caixa de onde o dinheiro saiu. A baixa é registrada no caixa automaticamente.</p>
+        <p className="mb-4 text-sm text-muted">Aqui aparecem as contas aprovadas que já foram enviadas para pagamento. Clique em "Pagar" e escolha o caixa de onde o dinheiro saiu. A baixa é registrada no caixa automaticamente.</p>
 
           <div className="card overflow-x-auto">
             <table className="w-full min-w-[820px]">

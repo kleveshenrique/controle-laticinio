@@ -71,6 +71,7 @@ model User {
   created                 Account[]                @relation("CreatedBy")
   reviewed                Account[]                @relation("ReviewedBy")
   paid                    Account[]                @relation("PaidBy")
+  sentToPayment           Account[]                @relation("SentToPaymentBy")
   rejections              Rejection[]
   edits                   AccountEdit[]
   accountNotes            AccountNote[]
@@ -161,6 +162,10 @@ model Account {
   reviewedAt      DateTime?
   rejectionReason String?
 
+  /// Conta aprovada enviada para pagamento (botão "Enviar para pagamento"). Só depois disso aparece em Pagamentos.
+  sentToPaymentById String?
+  sentToPaymentAt   DateTime?
+
   paidById         String?
   paidAt           DateTime?
   paymentReference String?
@@ -170,20 +175,21 @@ model Account {
   cancelReason   String?
   cashRegisterId String?
 
-  supplier      Supplier       @relation(fields: [supplierId], references: [id])
-  category      Category?      @relation(fields: [categoryId], references: [id])
-  paymentMethod PaymentMethod? @relation(fields: [paymentMethodId], references: [id])
-  createdBy     User           @relation("CreatedBy", fields: [createdById], references: [id])
-  reviewedBy    User?          @relation("ReviewedBy", fields: [reviewedById], references: [id])
-  paidBy        User?          @relation("PaidBy", fields: [paidById], references: [id])
-  canceledBy    User?          @relation("CanceledBy", fields: [canceledById], references: [id])
-  cashRegister  CashRegister?  @relation(fields: [cashRegisterId], references: [id])
-  cashMovement  CashMovement?
-  rejections    Rejection[]
-  edits         AccountEdit[]
-  attachments   Attachment[]
-  extraNotes    AccountNote[]
-  purchaseOrder PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id])
+  supplier        Supplier       @relation(fields: [supplierId], references: [id])
+  category        Category?      @relation(fields: [categoryId], references: [id])
+  paymentMethod   PaymentMethod? @relation(fields: [paymentMethodId], references: [id])
+  createdBy       User           @relation("CreatedBy", fields: [createdById], references: [id])
+  reviewedBy      User?          @relation("ReviewedBy", fields: [reviewedById], references: [id])
+  sentToPaymentBy User?          @relation("SentToPaymentBy", fields: [sentToPaymentById], references: [id])
+  paidBy          User?          @relation("PaidBy", fields: [paidById], references: [id])
+  canceledBy      User?          @relation("CanceledBy", fields: [canceledById], references: [id])
+  cashRegister    CashRegister?  @relation(fields: [cashRegisterId], references: [id])
+  cashMovement    CashMovement?
+  rejections      Rejection[]
+  edits           AccountEdit[]
+  attachments     Attachment[]
+  extraNotes      AccountNote[]
+  purchaseOrder   PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id])
 
   @@index([status, dueDate])
   @@index([parcelamentoId])

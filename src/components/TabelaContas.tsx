@@ -10,7 +10,7 @@ import { Anexos } from "@/components/Anexos";
 import { GerenciarAnexos } from "@/components/GerenciarAnexos";
 import { EditarConta } from "@/components/EditarConta";
 import { ExcluirAprovada } from "@/components/ExcluirAprovada";
-import { cancelar, estornarCancelamentoConta } from "@/app/actions";
+import { cancelar, enviarParaPagamento, estornarCancelamentoConta } from "@/app/actions";
 import { AcoesAprovacao } from "@/components/AcoesAprovacao";
 import { BotaoAcaoConta } from "@/components/AcoesContas";
 import { IconeCancelar, IconeEstornar } from "@/components/Icones";
@@ -28,7 +28,7 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
     where,
     orderBy: [{ dueDate: "asc" }, { code: "asc" }],
     take: 500,
-    include: { supplier: true, category: true, paymentMethod: { select: { name: true } }, extraNotes: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, createdBy: true, reviewedBy: true, paidBy: true, canceledBy: true, cashRegister: true, edits: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, attachments: { select: { id: true, kind: true, fileName: true }, orderBy: { createdAt: "asc" } }, rejections: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } } },
+    include: { supplier: true, category: true, paymentMethod: { select: { name: true } }, extraNotes: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, createdBy: true, reviewedBy: true, sentToPaymentBy: true, paidBy: true, canceledBy: true, cashRegister: true, edits: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } }, attachments: { select: { id: true, kind: true, fileName: true }, orderBy: { createdAt: "asc" } }, rejections: { orderBy: { createdAt: "desc" }, include: { user: { select: { name: true } } } } },
   });
   const admin = can(user, "ADMIN");
   const aprovador = can(user, "APROVAR");
@@ -52,6 +52,9 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
   const eventosDaConta = (a: Conta): EventoConta[] => [
     ...(a.reviewedBy && a.reviewedAt && (a.status === "APROVADA" || a.status === "PAGA")
       ? [{ key: "aprovada", data: a.reviewedAt, rotulo: "Aprovada", autor: a.reviewedBy.name, cls: "border-emerald-500 text-emerald-800" }]
+      : []),
+    ...(a.sentToPaymentBy && a.sentToPaymentAt && (a.status === "APROVADA" || a.status === "PAGA")
+      ? [{ key: "enviada", data: a.sentToPaymentAt, rotulo: "Enviada para pagamento", autor: a.sentToPaymentBy.name, cls: "border-sky-500 text-sky-800" }]
       : []),
     ...(a.canceledBy && a.canceledAt && a.status === "CANCELADA"
       ? [{ key: "cancelada", data: a.canceledAt, rotulo: "Cancelada", autor: a.canceledBy.name, texto: a.cancelReason ? `Motivo: ${a.cancelReason}` : undefined, cls: "border-red-500 text-red-700" }]
@@ -116,7 +119,7 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                     notes={a.notes} parcelas={a.parcelas} autor={{ name: a.createdBy.name, createdAt: a.createdAt }} extras={a.extraNotes} rejeicoes={a.rejections} edicoes={a.edits} />
                 </td>
                 <td className="td">
-                  <StatusBadge status={a.status} />
+                  <StatusBadge status={a.status} enviada={Boolean(a.sentToPaymentAt)} />
                   {a.rejectionReason && <div className="mt-1 text-xs text-red-700">Motivo: {a.rejectionReason}</div>}
                   {a.status === "CANCELADA" && a.cancelReason && <div className="mt-1 text-xs text-red-700">Motivo: {a.cancelReason}</div>}
                 </td>
@@ -130,6 +133,11 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                 <td className="td text-right font-medium">{brl(a.amount)}</td>
                 <td className="td">
                   <div className="flex flex-wrap items-center justify-end gap-2">
+                  {a.status === "APROVADA" && !a.sentToPaymentAt && editaAprovada && (
+                    <BotaoAcaoConta id={a.id} chave={`enviar-pagamento-${a.id}`} acao={enviarParaPagamento} className="btn btn-primary whitespace-nowrap" title="Enviar para pagamento" voltaTela={voltaTela}>
+                      Enviar para pagamento
+                    </BotaoAcaoConta>
+                  )}
                   {a.status === "PENDENTE" && aprovador && (
                     <AcoesAprovacao
                       id={a.id}

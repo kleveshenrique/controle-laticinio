@@ -7,6 +7,9 @@ export const STATUS = {
   CANCELADA: { label: "Cancelada", cls: "bg-gray-100 text-gray-600 border-gray-200" },
 } as const;
 
+/** Conta aprovada que ainda não foi enviada para pagamento (status APROVADA, sem sentToPaymentAt). */
+export const APROVADA_SEM_ENVIO = { label: "Aprovada, enviar p/ pagamento", cls: "bg-indigo-50 text-indigo-800 border-indigo-200" };
+
 /** Cor de "Vencidas" (não é um status, mas aparece no painel e nos filtros de Contas). */
 export const VENCIDAS_CLS = "bg-orange-50 text-orange-800 border-orange-200";
 
