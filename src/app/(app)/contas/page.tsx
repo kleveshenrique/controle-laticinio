@@ -7,8 +7,9 @@ import { STATUS, todayISO, VENCIDAS_CLS } from "@/lib/format";
 import { AbaAcao, AcoesContasProvider } from "@/components/AcoesContas";
 import { SecoesAprovacaoOrdens } from "@/components/SecoesAprovacaoOrdens";
 import { TabelaContas } from "@/components/TabelaContas";
+import { AreaBusca } from "@/components/AreaBusca";
 
-type SP = { status?: string; q?: string; de?: string; ate?: string; vencidas?: string; erro?: string; ok?: string };
+type SP = { status?: string; q?: string; de?: string; ate?: string; vencidas?: string; erro?: string; ok?: string; envio?: string };
 
 export default async function Contas({ searchParams: sp }: { searchParams: SP }) {
   const user = await requireUser();
@@ -41,6 +42,10 @@ export default async function Contas({ searchParams: sp }: { searchParams: SP })
       { supplier: { name: { contains: sp.q, mode: "insensitive" } } },
     ];
   }
+  // Aba "Aprovada": filtro "Enviar para pagamento" (ainda não enviadas, padrão) ou "Enviadas para pagamento".
+  const abaAprovada = !sp.vencidas && status === "APROVADA";
+  const enviadas = sp.envio === "enviadas";
+  if (abaAprovada) where.sentToPaymentAt = enviadas ? { not: null } : null;
   if (sp.de || sp.ate) {
     where.dueDate = {
       ...(where.dueDate as object | undefined),
@@ -58,6 +63,14 @@ export default async function Contas({ searchParams: sp }: { searchParams: SP })
       : 0,
   ]);
   const qtd = (k: string) => contagem.find((c) => c.status === k)?._count._all ?? 0;
+  const [qtdEnviar, qtdEnviadas] = abaAprovada
+    ? await Promise.all([
+        prisma.account.count({ where: { status: "APROVADA", sentToPaymentAt: null } }),
+        prisma.account.count({ where: { status: "APROVADA", sentToPaymentAt: { not: null } } }),
+      ])
+    : [0, 0];
+  // Mantém o período de vencimento ao trocar o filtro de envio.
+  const linkEnvio = (envio: string) => `/contas?${new URLSearchParams({ status: "APROVADA", envio, ...(sp.de ? { de: sp.de } : {}), ...(sp.ate ? { ate: sp.ate } : {}) })}`;
 
   // Aba "Aprovar": também mostra os orçamentos (cotações em análise) das ordens em cotação, para quem vê Ordens de compra.
   const abaAprovar = !sp.vencidas && status === "PENDENTE";
@@ -81,9 +94,10 @@ export default async function Contas({ searchParams: sp }: { searchParams: SP })
 
       {(() => {
         const form = (
-          <form className="card mb-4 grid gap-3 p-3 sm:grid-cols-[2fr_1fr_1fr_auto]">
+          <form className="card mb-4 grid gap-3 p-3 sm:grid-cols-[auto_1fr_1fr_auto] sm:items-center">
             {status && <input type="hidden" name="status" value={status} />}
-            <input name="q" defaultValue={sp.q} placeholder="Buscar fornecedor ou descrição" className="input" />
+            {abaAprovada && <input type="hidden" name="envio" value={enviadas ? "enviadas" : "enviar"} />}
+            <span className="text-sm text-muted">Vencimento</span>
             <input name="de" type="date" defaultValue={sp.de} className="input" title="Vencimento de" />
             <input name="ate" type="date" defaultValue={sp.ate} className="input" title="Vencimento até" />
             <button className="btn">Filtrar</button>
@@ -91,7 +105,7 @@ export default async function Contas({ searchParams: sp }: { searchParams: SP })
         );
         // Aba "Aprovar": o filtro fica recolhido no botão "Filtros" (aberto se já houver filtro aplicado).
         if (sp.vencidas || status !== "PENDENTE") return form;
-        const filtrando = Boolean(sp.q || sp.de || sp.ate);
+        const filtrando = Boolean(sp.de || sp.ate);
         return (
           <details className="mb-1" open={filtrando}>
             <summary className="btn mb-3 inline-flex cursor-pointer list-none [&::-webkit-details-marker]:hidden">
@@ -102,8 +116,20 @@ export default async function Contas({ searchParams: sp }: { searchParams: SP })
         );
       })()}
 
-      {verOrcamentos && <SecoesAprovacaoOrdens user={user} volta="/contas?status=PENDENTE" />}
-      <TabelaContas user={user} where={where} titulo={verOrcamentos ? "Contas" : undefined} />
+      <AreaBusca
+        placeholder="Buscar por número, fornecedor, descrição, valor…"
+        aoLado={
+          abaAprovada && (
+            <>
+              <AbaAcao href={linkEnvio("enviar")} ativa={!enviadas}>Enviar para pagamento ({qtdEnviar})</AbaAcao>
+              <AbaAcao href={linkEnvio("enviadas")} ativa={enviadas} cor={enviadas ? "border-sky-200 bg-sky-50 text-sky-800" : undefined}>✓ Enviadas para pagamento ({qtdEnviadas})</AbaAcao>
+            </>
+          )
+        }
+      >
+        {verOrcamentos && <SecoesAprovacaoOrdens user={user} volta="/contas?status=PENDENTE" />}
+        <TabelaContas user={user} where={where} titulo={verOrcamentos ? "Contas" : undefined} voltaTela={abaAprovada ? `/contas?status=APROVADA&envio=${enviadas ? "enviadas" : "enviar"}` : undefined} />
+      </AreaBusca>
       </AcoesContasProvider>
     </div>
   );

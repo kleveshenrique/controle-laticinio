@@ -190,6 +190,12 @@ export function EditarConta({
                 ) : (
                   <div className="hidden sm:block" />
                 )}
+                {aprovada && conta.parcelas.length > 1 ? (
+                  // Aprovada parcelada: valor e vencimentos de cada parcela ficam no botão "Anexar".
+                  <p className="rounded-md border border-line bg-gray-50 p-2 text-xs text-muted sm:col-span-2">
+                    Parcelada em {conta.parcelas.length}x. Valor, vencimentos e boletos das parcelas: use o botão “Anexar”.
+                  </p>
+                ) : (
                 <div className={`grid gap-3 sm:col-span-2 ${aprovada ? "sm:grid-cols-2" : "sm:grid-cols-[1fr_0.6fr_1fr]"}`}>
                   <div>
                     <label className="label" htmlFor={`${uid}-val`}>Valor (R$)</label>
@@ -226,6 +232,7 @@ export function EditarConta({
                     )}
                   </div>
                 </div>
+                )}
                 {n > 1 && (
                   <div className="sm:col-span-2">
                     <ParcelasEditor amount={dados.amount} parcelas={dados.parcelas} onChange={setParcela} colunas="grid-cols-1" />

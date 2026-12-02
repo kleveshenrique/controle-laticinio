@@ -42,13 +42,26 @@ export const formaPagamentoTexto = (forma: string | null | undefined, chavePix: 
   forma ? (ehPix(forma) && chavePix ? `${forma} (chave: ${chavePix})` : forma) : "";
 
 /** Uma parcela de conta parcelada (campo Account.parcelas). */
-export type ParcelaConta = { amount: number; dueDate: string };
+/** Parcela do plano de uma conta parcelada. `boletoId`: boleto (anexo da conta) desta parcela, definido na janela "Anexar". */
+export type ParcelaConta = { amount: number; dueDate: string; boletoId?: string };
 
 /** Lê o campo JSON Account.parcelas; devolve [] quando a conta não é parcelada. */
 export const lerParcelas = (json: unknown): ParcelaConta[] =>
   Array.isArray(json)
-    ? json.filter((p): p is ParcelaConta => typeof p?.amount === "number" && typeof p?.dueDate === "string")
+    ? json
+        .filter((p): p is ParcelaConta => typeof p?.amount === "number" && typeof p?.dueDate === "string")
+        .map((p) => ({ amount: p.amount, dueDate: p.dueDate, ...(typeof p.boletoId === "string" ? { boletoId: p.boletoId } : {}) }))
     : [];
+
+/**
+ * Boleto de cada parcela do plano: o indicado em `boletoId` e, nas parcelas sem indicação, os boletos ainda sem parcela
+ * na ordem em que foram anexados (o 1º boleto lançado vai para a 1ª parcela sem boleto, e assim por diante).
+ */
+export function boletosDoPlano<B extends { id: string }>(plano: { boletoId?: string }[], boletos: B[]): (B | undefined)[] {
+  const usados = new Set(plano.map((p) => p.boletoId).filter((id) => id && boletos.some((b) => b.id === id)));
+  const livres = boletos.filter((b) => !usados.has(b.id));
+  return plano.map((p) => (p.boletoId && usados.has(p.boletoId) ? boletos.find((b) => b.id === p.boletoId) : livres.shift()));
+}
 
 /** Uma alteração registrada no histórico de edição de uma conta (valores já formatados para exibição). */
 export type AlteracaoConta = { campo: string; de: string; para: string };
@@ -60,3 +73,13 @@ export const maskMoney = (v: string) => {
   const n = Number(digits) / 100;
   return "R$ " + n.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
+
+/** Divide um valor em centavos em `n` partes iguais; a diferença de arredondamento vai para a última. */
+export function dividirCentavos(total: number, n: number): number[] {
+  if (n < 1) return [];
+  const parte = Math.floor(total / n);
+  return Array.from({ length: n }, (_, k) => (k === n - 1 ? total - parte * (n - 1) : parte));
+}
+
+/** Descrição sem o sufixo de parcela: "Compra de leite (2/3)" → "Compra de leite". */
+export const descricaoSemParcela = (descricao: string) => descricao.replace(/\s*\(\d+\/\d+\)$/, "");

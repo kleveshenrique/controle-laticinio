@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ObsRecolhivel } from "@/components/ObsRecolhivel";
+import { TextoResumido } from "@/components/TextoResumido";
 import { brl, dateBR, dateTimeBR, lerParcelas, type AlteracaoConta } from "@/lib/format";
 
 type Nota = { id: string; text: string; createdAt: Date; user: { name: string } };
@@ -92,7 +93,7 @@ export function Observacoes({
           {listaParcelas.length > 1 && (
             <div className="text-muted">
               <span className="font-medium">Parcelado em {listaParcelas.length}x</span>
-              <span className="text-muted"> (vira uma conta por parcela ao aprovar)</span>
+              <span className="text-muted"> (vira uma conta por parcela ao enviar para pagamento)</span>
               <ul className="mt-0.5 grid gap-x-4 sm:grid-cols-2">
                 {listaParcelas.map((p, k) => (
                   <li key={k}>
@@ -105,6 +106,9 @@ export function Observacoes({
     </>
   );
 
+  // Título da janela que mostra a observação inteira (ex.: "Observação · Maria · 10/01/2027 08:30").
+  const tituloItem = (i: Item) => [i.tipo === "evento" ? i.rotulo : ESTILO[i.tipo].rotulo, i.autor, i.autor ? dateTimeBR(i.data) : ""].filter(Boolean).join(" · ");
+
   const historico = itens.map((i) => (
         <div key={i.key} className={`border-l-2 pl-2 ${i.tipo === "evento" ? i.cls : ESTILO[i.tipo].cls}`}>
           <span className="font-medium">
@@ -112,7 +116,7 @@ export function Observacoes({
             {i.autor && <> · {i.autor} · {dateTimeBR(i.data)}</>}
           </span>
           {i.tipo === "evento" ? (
-            i.texto && <> — <span className="whitespace-pre-line">{i.texto}</span></>
+            i.texto && <> — <TextoResumido texto={i.texto} titulo={tituloItem(i)} /></>
           ) : i.tipo === "alteracao" ? (
             <>
               {" — "}
@@ -133,14 +137,14 @@ export function Observacoes({
           ) : (
             <>
               {" — "}
-              <span className="whitespace-pre-line italic">{i.texto}</span>
+              <TextoResumido texto={i.texto} titulo={tituloItem(i)} className="italic" />
             </>
           )}
         </div>
   ));
 
   return (
-    <div className={`${className} space-y-1 break-words text-xs`}>
+    <div className={`${className} space-y-1 break-words text-xs [overflow-wrap:anywhere]`}>
       {/* Quadro do topo: dados da conta, quem lançou, quando, a observação do lançamento e as parcelas. */}
       {(conta || autor || obsLancamento || recolhido || aoLadoObs) && (
         <div className="space-y-0.5 rounded-md border border-gray-200 bg-gray-50 p-2">

@@ -14,23 +14,22 @@ export function arquivoAceito(f: { name: string; type: string }) {
   return ["application/pdf", "image/jpeg", "image/png"].includes(f.type) || /\.(pdf|jpe?g|png)$/.test(f.name.toLowerCase());
 }
 
-type RegraAnexo = { status: "APROVADA" | "PAGA"; admin?: boolean; primeiraParcela: boolean };
+type RegraAnexo = { status: "APROVADA" | "PAGA"; admin?: boolean };
 
 /**
  * Quem pode anexar em conta aprovada/paga (mesma regra na tela e no servidor):
- * - Aprovada: pedido não pode mais ser anexado; nota fiscal só na conta sem parcelamento ou na 1ª parcela; boleto sempre.
- * - Paga: só o administrador (que já foi verificado antes), com a mesma regra da nota fiscal.
+ * - Aprovada: pedido não pode mais ser anexado; nota fiscal e boleto sempre.
+ *   (Na conta parcelada, a nota fiscal anexada em uma parcela é copiada para todas; o boleto fica só na parcela.)
+ * - Paga: só o administrador (que já foi verificado antes).
  * - Comprovante de pagamento: só depois de paga (no pagamento ele é anexado pelo modal "Pagar").
  */
-export function podeAnexar(kind: TipoAnexo, { status, admin, primeiraParcela }: RegraAnexo) {
+export function podeAnexar(kind: TipoAnexo, { status, admin }: RegraAnexo) {
   if (kind === "PEDIDO") return status === "PAGA" && Boolean(admin);
-  if (kind === "NOTA_FISCAL") return primeiraParcela;
   if (kind === "COMPROVANTE") return status === "PAGA";
   return true;
 }
 
-export function motivoNaoAnexa(kind: TipoAnexo, { status, primeiraParcela }: RegraAnexo) {
-  if (kind === "NOTA_FISCAL" && !primeiraParcela) return "anexada somente na 1ª parcela";
+export function motivoNaoAnexa(kind: TipoAnexo, { status }: RegraAnexo) {
   if (kind === "PEDIDO" && status === "APROVADA") return "não pode mais ser anexado depois da aprovação";
   if (kind === "COMPROVANTE" && status === "APROVADA") return "anexado ao pagar a conta";
   return "somente o administrador pode alterar";

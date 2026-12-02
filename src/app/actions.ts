@@ -12,9 +12,11 @@ import { run } from "@/lib/action";
 import { UserError } from "@/lib/errors";
 import { PERMISSIONS, type PermissionName } from "@/lib/permissions";
 import { TODAS_TELAS } from "@/lib/telas";
-import { brl, dateBR, dateTimeBR, ehPix, lerParcelas, parseMoney, type AlteracaoConta, type ParcelaConta } from "@/lib/format";
+import { boletosDoPlano, brl, dateBR, dateTimeBR, descricaoSemParcela, dividirCentavos, ehPix, lerParcelas, parseMoney, type AlteracaoConta, type ParcelaConta } from "@/lib/format";
 import { MAX_ANEXOS, MAX_PDF_BYTES, MAX_PDF_MB, podeAnexar, TIPOS_ANEXO, type TipoAnexo } from "@/lib/anexos";
 import { comPdfsNoS3, copiarPdf, enviarAvatar, excluirPdfs, removerPdfs, type TipoAvatar } from "@/lib/storage";
+import { numeroParcela } from "@/lib/parcelamento";
+import { randomUUID } from "node:crypto";
 import { documentoValido, soDigitos, telefoneValido, UFS, type TipoPessoa } from "@/lib/documentos";
 
 const ids = (fd: FormData) => fd.getAll("ids").map(String);
@@ -312,7 +314,7 @@ export async function cancelar(formData: FormData) {
 /**
  * Exclui uma parcela/conta aprovada (ainda não paga): sai de Aprovadas e Pagamentos e vai para Canceladas,
  * mantendo o histórico. O boleto é apagado do S3 (último passo da transação: se o S3 falhar, nada muda).
- * Quem lança, quem aprova ou o administrador.
+ * Quem lança, quem aprova ou o administrador; depois de enviada para pagamento, só o administrador.
  */
 export async function excluirAprovada(formData: FormData) {
   const volta = telaAprovacao(formData, "/contas?status=APROVADA", "voltaTela");
@@ -324,11 +326,14 @@ export async function excluirAprovada(formData: FormData) {
     });
     if (!acc) throw new UserError("Conta não encontrada.");
     if (!can(user, "ADMIN") && !can(user, "LANCAR") && !can(user, "APROVAR")) throw new UserError("Você não tem permissão para excluir contas aprovadas.");
+    if (acc.sentToPaymentAt && !can(user, "ADMIN"))
+      throw new UserError(`Conta #${acc.code} já foi enviada para pagamento; só o administrador pode excluí-la.`);
     let ultima = false;
     let notasApagadas = 0;
     await prisma.$transaction(async (tx) => {
       const res = await tx.account.updateMany({
-        where: { id: acc.id, status: "APROVADA" },
+        // Sem ser administrador, só enquanto não foi enviada para pagamento.
+        where: { id: acc.id, status: "APROVADA", ...(can(user, "ADMIN") ? {} : { sentToPaymentAt: null }) },
         data: { status: "CANCELADA", canceledById: user.id, canceledAt: new Date(), cancelReason: "Excluída em Aprovadas." },
       });
       if (!res.count) throw new UserError(`Conta #${acc.code} não está mais aprovada (pode já ter sido paga) e não pode ser excluída.`);
@@ -476,6 +481,8 @@ export async function editarConta(formData: FormData) {
     // Aprovada: quem lança, quem aprova ou o administrador. Aguardando/rejeitada: só quem lançou ou o administrador.
     if (acc.status === "APROVADA") {
       if (!can(user, "ADMIN") && !can(user, "LANCAR") && !can(user, "APROVAR")) throw new UserError("Você não tem permissão para editar contas aprovadas.");
+      if (acc.sentToPaymentAt && !can(user, "ADMIN"))
+        throw new UserError(`Conta #${acc.code} já foi enviada para pagamento; só o administrador pode editá-la.`);
     } else if (acc.createdById !== user.id && !can(user, "ADMIN")) throw new UserError("Só quem lançou (ou o administrador) pode editar a conta.");
     const naoEditavel = `Conta #${acc.code} já foi paga ou cancelada e não pode ser editada.`;
     if (acc.status !== "PENDENTE" && acc.status !== "REJEITADA" && acc.status !== "APROVADA") throw new UserError(naoEditavel);
@@ -503,6 +510,12 @@ export async function editarConta(formData: FormData) {
     });
     if (!parsed.success) throw new UserError(parsed.error.issues[0].message);
     const r = parsed.data;
+    // Aprovada com plano de parcelas: valor e vencimentos ficam na janela "Anexar" (aqui não mudam).
+    const planoAprovada = aprovada ? lerParcelas(acc.parcelas) : [];
+    if (planoAprovada.length >= 2) {
+      r.amount = String(Number(acc.amount)).replace(".", ",");
+      r.dueDate = acc.dueDate.toISOString().slice(0, 10);
+    }
     const amount = parseMoney(r.amount);
     if (!(amount > 0)) throw new UserError("Informe um valor válido.");
     // Parcelas editadas no modal (com 2 ou mais a conta fica parcelada; com 1 deixa de ser).
@@ -560,7 +573,7 @@ export async function editarConta(formData: FormData) {
     comparar("Chave Pix", acc.pixKey ?? "", pixKey ?? "");
     comparar("Valor", brl(acc.amount), brl(amount));
     comparar("Vencimento", dateBR(acc.dueDate), dateBR(dueDate));
-    comparar("Parcelas", textoParcelas(parcelasAntes), textoParcelas(parcelas));
+    if (!aprovada) comparar("Parcelas", textoParcelas(parcelasAntes), textoParcelas(parcelas));
     comparar("Observações", acc.notes ?? "", r.notes ?? "");
     for (const a of acc.attachments.filter((a) => remover.includes(a.id)))
       mudancas.push({ campo: `${TIPOS_ANEXO[a.kind].label} (removido)`, de: a.fileName, para: "" });
@@ -569,7 +582,8 @@ export async function editarConta(formData: FormData) {
 
     await comPdfsNoS3(novos, (enviados) => prisma.$transaction(async (tx) => {
       const res = await tx.account.updateMany({
-        where: { id: acc.id, status },
+        // Aprovada, sem ser administrador: só enquanto não foi enviada para pagamento.
+        where: { id: acc.id, status, ...(aprovada && !can(user, "ADMIN") ? { sentToPaymentAt: null } : {}) },
         data: {
           description: r.description,
           supplierId: supplier.id,
@@ -579,7 +593,8 @@ export async function editarConta(formData: FormData) {
           amount,
           dueDate,
           notes: r.notes || null,
-          parcelas: parcelas.length ? parcelas : Prisma.DbNull,
+          // Aprovada: o plano de parcelas (com os boletos) não muda por aqui.
+          ...(aprovada ? {} : { parcelas: parcelas.length ? parcelas : Prisma.DbNull }),
           // Rejeitada: ao salvar a correção, a conta volta automaticamente para aprovação.
           ...(status === "REJEITADA" ? { status: "PENDENTE" as const, reviewedById: null, reviewedAt: null, rejectionReason: null } : {}),
         },
@@ -596,9 +611,11 @@ export async function editarConta(formData: FormData) {
 }
 
 /**
- * Anexos de uma conta aprovada ou paga (aba Contas).
- * Aprovada: quem lança pode adicionar nota fiscal e boletos; só o administrador mexe no pedido e remove arquivos.
+ * Anexos e parcelas de uma conta aprovada ou paga (janela "Anexar").
+ * Aprovada: quem lança/paga pode adicionar nota fiscal e boletos; só o administrador mexe no pedido e remove arquivos.
  * Paga: só o administrador pode alterar.
+ * Parcelas ainda não enviadas para pagamento: dá para incluir/remover parcelas e mudar o vencimento
+ * (o valor que sobra é dividido igualmente); o valor de cada parcela só o administrador define.
  */
 export async function gerenciarAnexos(formData: FormData) {
   const v = formData.get("volta");
@@ -610,40 +627,378 @@ export async function gerenciarAnexos(formData: FormData) {
     const admin = can(user, "ADMIN");
     const acc = await prisma.account.findUnique({
       where: { id: String(formData.get("id")) },
-      include: { attachments: { select: { id: true, kind: true, storageKey: true } } },
+      include: { attachments: { select: { id: true, kind: true, fileName: true, size: true, contentType: true, storageKey: true, data: true }, orderBy: { createdAt: "asc" } } },
     });
     if (!acc) throw new UserError("Conta não encontrada.");
     if (acc.status === "PAGA" && !admin) throw new UserError(`Conta #${acc.code} já foi paga; só o administrador pode alterar os anexos.`);
     if (acc.status !== "APROVADA" && acc.status !== "PAGA")
       throw new UserError(`Conta #${acc.code} não está aprovada; os anexos não podem ser alterados.`);
 
-    // Nota fiscal só na conta sem parcelamento ou na 1ª parcela (a conta original).
-    const regra = { status: acc.status, admin, primeiraParcela: !acc.parcelamentoId || acc.parcelamentoId === acc.id };
+    const regra = { status: acc.status, admin };
     const { remover, novos } = await lerAlteracoesAnexos(formData, acc.attachments, {
       podeAlterar: (k) => podeAnexar(k, regra),
       podeRemover: admin,
       negado: (k) =>
         k === "PEDIDO"
           ? "O pedido não pode mais ser anexado depois da aprovação."
-          : k === "NOTA_FISCAL"
-            ? "A nota fiscal só pode ser anexada na 1ª parcela."
-            : k === "COMPROVANTE"
-              ? "O comprovante de pagamento é anexado ao pagar a conta."
-              : "Só o administrador pode remover anexos.",
+          : k === "COMPROVANTE"
+            ? "O comprovante de pagamento é anexado ao pagar a conta."
+            : "Só o administrador pode remover anexos.",
       // Depois de aprovada, cada conta é uma parcela: um boleto só.
       limites: { BOLETO: 1 },
     });
-    if (!novos.length && !remover.length) throw new UserError("Nenhuma alteração nos anexos.");
+    // Conta aprovada ainda não enviada para pagamento: continua uma conta só, com o plano de parcelas (Account.parcelas).
+    // Aqui se define quantidade, vencimentos, valores e o boleto de cada parcela; ao enviar para pagamento ela é dividida.
+    if (acc.status === "APROVADA" && !acc.sentToPaymentAt && !acc.parcelamentoId) {
+      const iso = (d: Date) => d.toISOString().slice(0, 10);
+      const textoParcelas = (l: ParcelaConta[]) =>
+        l.map((p, k) => `${k + 1}/${l.length} ${brl(p.amount)} em ${dateBR(new Date(p.dueDate + "T00:00:00.000Z"))}`).join("; ");
+      const lido = lerParcelas(acc.parcelas);
+      const planoAntes: ParcelaConta[] = lido.length >= 2 ? lido : [{ amount: Number(acc.amount), dueDate: iso(acc.dueDate) }];
+      const boletosConta = acc.attachments.filter((a) => a.kind === "BOLETO");
+      const boletoAntes = boletosDoPlano(planoAntes, boletosConta);
 
-    await comPdfsNoS3(novos, (enviados) =>
-      prisma.$transaction(async (tx) => {
-        await tx.attachment.deleteMany({ where: { id: { in: remover }, accountId: acc.id } });
-        if (enviados.length) await tx.attachment.createMany({ data: enviados.map((a) => ({ ...a, accountId: acc.id })) });
-        // Por último: exclui no S3 e só então a transação confirma a exclusão no banco.
-        await excluirDoS3(acc.attachments.filter((a) => remover.includes(a.id)).map((a) => a.storageKey));
-      }, { timeout: 30000 }),
-    );
-    return `Anexos da conta #${acc.code} atualizados.`;
+      // Boletos a remover (só o administrador).
+      const removerBoletos = formData.getAll("remover_boleto").map(String).filter((id) => boletosConta.some((b) => b.id === id) && !remover.includes(id));
+      if (removerBoletos.length && !admin) throw new UserError("Só o administrador pode remover anexos.");
+      const saiu = (id?: string) => !!id && (remover.includes(id) || removerBoletos.includes(id));
+
+      // Novo plano (só vem quando quantidade, vencimento ou valor mudou); sem ele, o plano continua o mesmo.
+      type ItemPlano = { chave: string; antes?: number; dueDate: string; centavos: number };
+      let itens: ItemPlano[] = planoAntes.map((p, k) => ({ chave: `plano-${k}`, antes: k, dueDate: p.dueDate, centavos: Math.round(p.amount * 100) }));
+      const rawPlano = formData.get("parcelas");
+      if (rawPlano !== null) {
+        let json: unknown;
+        try {
+          json = JSON.parse(String(rawPlano));
+        } catch {
+          throw new UserError("Parcelas inválidas.");
+        }
+        const lidos = z
+          .array(z.object({ chave: z.string().max(40), dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), centavos: z.number().int() }))
+          .min(1, "A conta precisa ter ao menos uma parcela.")
+          .max(120, "No máximo 120 parcelas.")
+          .safeParse(json);
+        if (!lidos.success) {
+          const msg = lidos.error.issues[0].message;
+          throw new UserError(msg.startsWith("A conta") || msg.startsWith("No máximo") ? msg : "Parcelas inválidas.");
+        }
+        const vistos = new Set<number>();
+        itens = lidos.data.map((i) => {
+          if (Number.isNaN(new Date(i.dueDate + "T00:00:00.000Z").getTime())) throw new UserError("Vencimento inválido.");
+          const m = i.chave.match(/^plano-(\d+)$/);
+          if (m) {
+            const k = Number(m[1]);
+            if (k >= planoAntes.length || vistos.has(k)) throw new UserError("A conta foi alterada por outra pessoa. Abra a janela de novo.");
+            vistos.add(k);
+            return { chave: i.chave, antes: k, dueDate: i.dueDate, centavos: i.centavos };
+          }
+          if (!/^novo-\d+$/.test(i.chave)) throw new UserError("Parcelas inválidas.");
+          return { chave: i.chave, dueDate: i.dueDate, centavos: i.centavos };
+        });
+        // Valor: o administrador define cada parcela; os demais não mexem no valor — se a quantidade mudou,
+        // o total da conta é dividido igualmente entre as parcelas.
+        if (!admin) {
+          const mudouQuantidade = itens.length !== planoAntes.length || itens.some((i) => i.antes === undefined);
+          const ordem = [...itens].sort((x, y) => x.dueDate.localeCompare(y.dueDate));
+          if (mudouQuantidade) {
+            const partes = dividirCentavos(Math.round(Number(acc.amount) * 100), ordem.length);
+            ordem.forEach((i, k) => (i.centavos = partes[k]));
+          } else {
+            itens.forEach((i) => (i.centavos = Math.round(planoAntes[i.antes!].amount * 100)));
+          }
+        }
+        if (itens.some((i) => i.centavos <= 0)) throw new UserError("Toda parcela precisa ter valor maior que zero.");
+      }
+      itens.sort((x, y) => x.dueDate.localeCompare(y.dueDate));
+      const nome = (k: number) => (itens.length > 1 ? `Parcela ${k + 1}/${itens.length}` : `Conta #${acc.code}`);
+
+      // Boleto de cada parcela: um só. O de parcela removida é apagado.
+      const novosBoletos: (Awaited<ReturnType<typeof lerPdfs>>[number] & { id: string })[] = [];
+      const boletoFinal: (string | undefined)[] = [];
+      for (const [k, i] of itens.entries()) {
+        const atual = i.antes !== undefined ? boletoAntes[i.antes]?.id : undefined;
+        const fica = atual && !saiu(atual) ? atual : undefined;
+        const files = await lerPdfs(formData, `boleto_${i.chave}`, "BOLETO", `${nome(k)}, boleto`, 1);
+        if (files.length && fica) throw new UserError(`${nome(k)} já tem boleto: no máximo um boleto por parcela.`);
+        const novo = files.map((f) => ({ ...f, id: randomUUID() }));
+        novosBoletos.push(...novo);
+        boletoFinal.push(novo[0]?.id ?? fica);
+      }
+      const mantidos = new Set(boletoFinal.filter(Boolean));
+      // Boletos que deixam de ter parcela (parcela removida) também são apagados.
+      const boletosApagados = boletosConta.filter((b) => saiu(b.id) || (boletoAntes.some((x) => x?.id === b.id) && !mantidos.has(b.id)));
+
+      const planoNovo: ParcelaConta[] = itens.map((i, k) => ({ amount: i.centavos / 100, dueDate: i.dueDate, ...(boletoFinal[k] ? { boletoId: boletoFinal[k] } : {}) }));
+      const total = itens.reduce((soma, i) => soma + i.centavos, 0);
+      const mudancas: AlteracaoConta[] = [];
+      const semBoleto = (l: ParcelaConta[]) => l.map(({ amount, dueDate }) => ({ amount, dueDate }));
+      if (textoParcelas(semBoleto(planoAntes)) !== textoParcelas(semBoleto(planoNovo)))
+        mudancas.push({ campo: "Parcelas", de: textoParcelas(planoAntes), para: textoParcelas(planoNovo) });
+      if (total !== Math.round(Number(acc.amount) * 100)) mudancas.push({ campo: "Valor", de: brl(acc.amount), para: brl(total / 100) });
+      // Plano gravado (com o boleto de cada parcela) mudou? Conta com uma parcela só não guarda plano.
+      const mudouPlano = JSON.stringify(planoNovo.length > 1 ? planoNovo : []) !== JSON.stringify(lido.length >= 2 ? lido : []);
+
+      if (!novos.length && !remover.length && !novosBoletos.length && !boletosApagados.length && !mudancas.length && !mudouPlano)
+        throw new UserError("Nenhuma alteração.");
+
+      const apagar = [...acc.attachments.filter((a) => remover.includes(a.id) && a.kind !== "BOLETO"), ...boletosApagados];
+      await comPdfsNoS3([...novos.map((a) => ({ ...a, id: randomUUID() })), ...novosBoletos], (enviados) =>
+        prisma.$transaction(async (tx) => {
+          const res = await tx.account.updateMany({
+            where: { id: acc.id, status: "APROVADA", sentToPaymentAt: null, parcelamentoId: null },
+            data: {
+              amount: total / 100,
+              dueDate: new Date(planoNovo[0].dueDate + "T00:00:00.000Z"),
+              parcelas: planoNovo.length > 1 ? (planoNovo as Prisma.InputJsonValue) : Prisma.DbNull,
+            },
+          });
+          if (!res.count) throw new UserError(`Conta #${acc.code} foi alterada por outra pessoa (pode já ter sido enviada para pagamento). Tente novamente.`);
+          await tx.attachment.deleteMany({ where: { id: { in: apagar.map((a) => a.id) }, accountId: acc.id } });
+          if (enviados.length) await tx.attachment.createMany({ data: enviados.map((a) => ({ ...a, accountId: acc.id })) });
+          if (mudancas.length) await tx.accountEdit.create({ data: { accountId: acc.id, userId: user.id, changes: mudancas } });
+          // Por último: exclui no S3 e só então a transação confirma a exclusão no banco.
+          await excluirDoS3(apagar.map((a) => a.storageKey));
+        }, { timeout: 30000 }),
+      );
+      return `Conta #${acc.code} atualizada.` + (planoNovo.length > 1 ? ` ${planoNovo.length} parcelas: serão divididas ao enviar para pagamento.` : "");
+    }
+
+    // Parcelas da conta (ou só ela, se não for parcelada): cada uma recebe o seu boleto, e as que ainda não foram
+    // enviadas para pagamento podem ter vencimento/valor ajustados ou ser removidas; também dá para incluir parcelas.
+    const grupo = acc.parcelamentoId ?? acc.id;
+    const parcelas = await prisma.account.findMany({
+      where: { OR: [{ id: grupo }, { parcelamentoId: grupo }], status: { in: ["APROVADA", "PAGA"] } },
+      orderBy: { code: "asc" },
+      select: {
+        id: true, code: true, description: true, amount: true, dueDate: true, status: true, sentToPaymentAt: true, parcelamentoId: true,
+        attachments: { select: { id: true, kind: true, fileName: true, storageKey: true } },
+      },
+    });
+    type Parcela = (typeof parcelas)[number];
+    const travada = (p: Parcela) => p.status !== "APROVADA" || Boolean(p.sentToPaymentAt);
+    const centavosDe = (v: Prisma.Decimal) => Math.round(Number(v) * 100);
+    const nomeParcela = (p: Parcela) => {
+      const num = p.parcelamentoId ? numeroParcela(p.description) : "";
+      return num ? `Parcela ${num} (#${p.code})` : `Conta #${p.code}`;
+    };
+
+    // Novo plano de parcelas (só vem quando a quantidade, o vencimento ou o valor mudou).
+    type Item = { id?: string; chave: string; dueDate: Date; centavos: number; parcela?: Parcela };
+    let plano: Item[] | null = null;
+    const rawPlano = formData.get("parcelas");
+    if (rawPlano !== null) {
+      let lido: unknown;
+      try {
+        lido = JSON.parse(String(rawPlano));
+      } catch {
+        throw new UserError("Parcelas inválidas.");
+      }
+      const itens = z
+        .array(z.object({ id: z.string().optional(), chave: z.string().max(40), dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), centavos: z.number().int() }))
+        .min(1, "A conta precisa ter ao menos uma parcela.")
+        .max(120, "No máximo 120 parcelas.")
+        .safeParse(lido);
+      if (!itens.success) {
+        const msg = itens.error.issues[0].message;
+        throw new UserError(msg.startsWith("A conta") || msg.startsWith("No máximo") ? msg : "Parcelas inválidas.");
+      }
+
+      const vistos = new Set<string>();
+      const lista: Item[] = itens.data.map((i) => {
+        const dueDate = new Date(i.dueDate + "T00:00:00.000Z");
+        if (Number.isNaN(dueDate.getTime())) throw new UserError("Vencimento inválido.");
+        if (!i.id) {
+          if (!/^novo-\d+$/.test(i.chave)) throw new UserError("Parcelas inválidas.");
+          return { chave: i.chave, dueDate, centavos: i.centavos };
+        }
+        const parcela = parcelas.find((p) => p.id === i.id);
+        if (!parcela || vistos.has(i.id)) throw new UserError("A conta foi alterada por outra pessoa. Abra a janela de novo.");
+        vistos.add(i.id);
+        // Parcela já enviada para pagamento (ou paga): fica como está.
+        if (travada(parcela)) return { id: i.id, chave: i.id, dueDate: parcela.dueDate, centavos: centavosDe(parcela.amount), parcela };
+        return { id: i.id, chave: i.id, dueDate, centavos: i.centavos, parcela };
+      });
+      // Remover parcela: antes de enviar para pagamento, quem tem acesso; depois de enviada, só o administrador;
+      // paga, ninguém (o pagamento já saiu do caixa).
+      for (const p of parcelas.filter((p) => !vistos.has(p.id))) {
+        if (p.status === "PAGA") throw new UserError(`${nomeParcela(p)} já foi paga e não pode ser removida.`);
+        if (p.sentToPaymentAt && !admin) throw new UserError(`${nomeParcela(p)} já foi enviada para pagamento; só o administrador pode removê-la.`);
+      }
+
+      // Ordem final: pelo vencimento (é a numeração "k/n").
+      lista.sort((x, y) => x.dueDate.getTime() - y.dueDate.getTime() || (x.parcela?.code ?? Infinity) - (y.parcela?.code ?? Infinity));
+
+      // Valor: o administrador define cada parcela; os demais não mexem no valor — se a quantidade de parcelas mudou,
+      // o que sobra do total (depois das parcelas já enviadas/pagas) é dividido igualmente entre as parcelas livres.
+      if (!admin) {
+        const mudouQuantidade = lista.length !== parcelas.length || lista.some((i) => !i.id);
+        const livres = lista.filter((i) => !i.parcela || !travada(i.parcela));
+        if (mudouQuantidade) {
+          const total = parcelas.reduce((soma, p) => soma + centavosDe(p.amount), 0);
+          const restante = total - lista.filter((i) => i.parcela && travada(i.parcela)).reduce((soma, i) => soma + i.centavos, 0);
+          // Sem parcela livre para receber o valor, o total da conta mudaria (só o administrador pode).
+          if (!livres.length && restante !== 0)
+            throw new UserError("Não há parcela ainda não enviada para pagamento para receber o valor da parcela removida. Inclua uma parcela nova.");
+          const partes = dividirCentavos(restante, livres.length);
+          livres.forEach((i, k) => (i.centavos = partes[k]));
+        } else {
+          livres.forEach((i) => (i.centavos = centavosDe(i.parcela!.amount)));
+        }
+      }
+      if (lista.some((i) => i.centavos <= 0)) throw new UserError("Toda parcela precisa ter valor maior que zero.");
+      plano = lista;
+    }
+    const removidas = plano ? parcelas.filter((p) => !plano!.some((i) => i.id === p.id)) : [];
+
+    // Boletos a remover (só o administrador), de qualquer parcela da conta.
+    const boletosDoGrupo = parcelas.flatMap((p) => p.attachments.filter((x) => x.kind === "BOLETO").map((x) => ({ ...x, accountId: p.id })));
+    const removerBoletos = formData.getAll("remover_boleto").map(String).filter((id) => boletosDoGrupo.some((b) => b.id === id) && !remover.includes(id));
+    if (removerBoletos.length && !admin) throw new UserError("Só o administrador pode remover anexos.");
+
+    // Id das parcelas novas já definido aqui, para ligar boletos e cópias da nota fiscal/pedido.
+    const novasParcelas = (plano ?? []).filter((i) => !i.id).map((i) => ({ ...i, novoId: randomUUID() }));
+
+    // Boleto de cada parcela (existente ou nova): um só, e só na parcela correspondente.
+    const novosBoletos: (Awaited<ReturnType<typeof lerPdfs>>[number] & { accountId: string })[] = [];
+    for (const p of parcelas.filter((p) => !removidas.includes(p))) {
+      const nome = nomeParcela(p);
+      const files = await lerPdfs(formData, `boleto_${p.id}`, "BOLETO", `${nome}, boleto`, 1);
+      if (!files.length) continue;
+      if (p.status === "PAGA" && !admin) throw new UserError(`${nome} já foi paga; só o administrador pode alterar os anexos.`);
+      const ficam = p.attachments.filter((x) => x.kind === "BOLETO" && !remover.includes(x.id) && !removerBoletos.includes(x.id)).length;
+      if (ficam) throw new UserError(`${nome} já tem boleto: no máximo um boleto por parcela.`);
+      novosBoletos.push(...files.map((f) => ({ ...f, accountId: p.id })));
+    }
+    for (const np of novasParcelas) {
+      const files = await lerPdfs(formData, `boleto_${np.chave}`, "BOLETO", "Parcela nova, boleto", 1);
+      novosBoletos.push(...files.map((f) => ({ ...f, accountId: np.novoId })));
+    }
+    if (novos.filter((a) => a.kind === "BOLETO").length + novosBoletos.filter((b) => b.accountId === acc.id).length > 1)
+      throw new UserError("No máximo um boleto por parcela.");
+
+    // O que muda em cada parcela existente (vencimento, valor e o número "k/n" na descrição).
+    const base = descricaoSemParcela(acc.description);
+    const n = plano?.length ?? 0;
+    const descricao = (k: number) => (n > 1 ? `${base} (${k + 1}/${n})` : base);
+    const atualizacoes = (plano ?? []).flatMap((i, k) => {
+      if (!i.parcela) return [];
+      const p = i.parcela;
+      const mudancas: AlteracaoConta[] = [];
+      if (i.dueDate.getTime() !== p.dueDate.getTime()) mudancas.push({ campo: "Vencimento", de: dateBR(p.dueDate), para: dateBR(i.dueDate) });
+      if (i.centavos !== centavosDe(p.amount)) mudancas.push({ campo: "Valor", de: brl(p.amount), para: brl(i.centavos / 100) });
+      if (n !== parcelas.length) mudancas.push({ campo: "Parcelamento", de: `${parcelas.length}x`, para: `${n}x` });
+      const description = descricao(k);
+      if (!mudancas.length && description === p.description && (n < 2 || p.parcelamentoId === grupo)) return [];
+      return [{ p, dueDate: i.dueDate, centavos: i.centavos, description, mudancas }];
+    });
+
+    if (!novos.length && !remover.length && !novosBoletos.length && !removerBoletos.length && !atualizacoes.length && !removidas.length && !novasParcelas.length)
+      throw new UserError("Nenhuma alteração.");
+
+    // Nota fiscal nova: vai para todas as parcelas (menos as que já têm um arquivo com o mesmo nome);
+    // boleto e comprovante ficam só na parcela correspondente.
+    const outrasParcelas = parcelas.filter((p) => p.id !== acc.id && !removidas.includes(p));
+    const arquivos = [
+      ...novos.flatMap((a) => [
+        { ...a, accountId: acc.id },
+        ...(a.kind === "NOTA_FISCAL"
+          ? [
+              ...outrasParcelas
+                .filter((p) => !p.attachments.some((x) => x.kind === "NOTA_FISCAL" && x.fileName === a.fileName))
+                .map((p) => ({ ...a, accountId: p.id })),
+              ...novasParcelas.map((np) => ({ ...a, accountId: np.novoId })),
+            ]
+          : []),
+      ]),
+      ...novosBoletos,
+    ];
+    // Boleto de parcela removida também é apagado (como ao excluir uma conta aprovada).
+    const apagar = [
+      ...acc.attachments.filter((a) => remover.includes(a.id)),
+      ...boletosDoGrupo.filter((b) => removerBoletos.includes(b.id) || removidas.some((p) => p.id === b.accountId)),
+    ];
+
+    // Parcelas novas recebem cópia da nota fiscal e do pedido que esta conta já tem.
+    const copias: string[] = [];
+    try {
+      const copiasNovas: { accountId: string; kind: AttachmentKind; fileName: string; size: number; contentType: string | null; storageKey: string | null; data: Buffer | null }[] = [];
+      for (const np of novasParcelas) {
+        for (const x of acc.attachments.filter((x) => (x.kind === "NOTA_FISCAL" || x.kind === "PEDIDO") && !remover.includes(x.id))) {
+          const storageKey = x.storageKey ? await copiarPdf(x.storageKey) : null;
+          if (storageKey) copias.push(storageKey);
+          copiasNovas.push({ accountId: np.novoId, kind: x.kind, fileName: x.fileName, size: x.size, contentType: x.contentType, storageKey, data: storageKey ? null : x.data });
+        }
+      }
+
+      await comPdfsNoS3(arquivos, (enviados) =>
+        prisma.$transaction(async (tx) => {
+          // Parcelas removidas: canceladas (ficam em Contas → Canceladas com o motivo).
+          for (const p of removidas) {
+            const res = await tx.account.updateMany({
+              where: { id: p.id, status: "APROVADA" },
+              data: { status: "CANCELADA", canceledById: user.id, canceledAt: new Date(), cancelReason: "Parcela removida ao alterar o parcelamento." },
+            });
+            if (!res.count) throw new UserError(`${nomeParcela(p)} foi paga por outra pessoa e não pode mais ser removida. Tente novamente.`);
+          }
+          for (const u of atualizacoes) {
+            const livre = !travada(u.p);
+            const res = await tx.account.updateMany({
+              where: livre ? { id: u.p.id, status: "APROVADA", sentToPaymentAt: null } : { id: u.p.id },
+              data: {
+                description: u.description,
+                ...(n > 1 ? { parcelamentoId: grupo } : {}),
+                ...(livre ? { dueDate: u.dueDate, amount: new Prisma.Decimal(u.centavos).div(100) } : {}),
+              },
+            });
+            if (!res.count) throw new UserError(`${nomeParcela(u.p)} foi alterada por outra pessoa (pode já ter sido enviada para pagamento). Tente novamente.`);
+            // Fica no histórico ("Obs") da parcela.
+            if (u.mudancas.length) await tx.accountEdit.create({ data: { accountId: u.p.id, userId: user.id, changes: u.mudancas } });
+          }
+          for (const np of novasParcelas) {
+            const k = plano!.findIndex((i) => i.chave === np.chave);
+            await tx.account.create({
+              data: {
+                id: np.novoId,
+                description: descricao(k),
+                supplierId: acc.supplierId,
+                categoryId: acc.categoryId,
+                paymentMethodId: acc.paymentMethodId,
+                pixKey: acc.pixKey,
+                amount: new Prisma.Decimal(np.centavos).div(100),
+                dueDate: np.dueDate,
+                notes: acc.notes,
+                parcelamentoId: grupo,
+                purchaseOrderId: acc.purchaseOrderId,
+                status: "APROVADA",
+                createdById: acc.createdById,
+                createdAt: acc.createdAt,
+                reviewedById: acc.reviewedById,
+                reviewedAt: acc.reviewedAt,
+              },
+            });
+            await tx.accountEdit.create({
+              data: { accountId: np.novoId, userId: user.id, changes: [{ campo: "Parcelamento", de: `${parcelas.length}x`, para: `${n}x (parcela incluída)` }] },
+            });
+          }
+          if (copiasNovas.length) await tx.attachment.createMany({ data: copiasNovas });
+          await tx.attachment.deleteMany({ where: { id: { in: apagar.map((a) => a.id) } } });
+          if (enviados.length) await tx.attachment.createMany({ data: enviados });
+          // Por último: exclui no S3 e só então a transação confirma a exclusão no banco.
+          await excluirDoS3(apagar.map((a) => a.storageKey));
+        }, { timeout: 30000 }),
+      );
+    } catch (e) {
+      await removerPdfs(copias);
+      throw e;
+    }
+
+    const partes = [
+      arquivos.length - novos.length - novosBoletos.length > 0 ? "nota fiscal copiada para as outras parcelas" : "",
+      plano && n !== parcelas.length ? `parcelamento alterado de ${parcelas.length}x para ${n}x` : "",
+      atualizacoes.some((u) => u.mudancas.some((m) => m.campo !== "Parcelamento")) ? "vencimentos/valores atualizados" : "",
+    ].filter(Boolean);
+    return `Conta #${acc.code} atualizada.` + (partes.length ? ` ${partes.join("; ").replace(/^./, (c) => c.toUpperCase())}.` : "");
   });
 }
 
@@ -664,74 +1019,14 @@ export async function aprovar(formData: FormData) {
       throw new UserError("Você não pode aprovar contas que você mesmo lançou.");
     }
 
-    // Contas parceladas são desmembradas: a própria conta vira a 1ª parcela e as demais viram contas novas, já aprovadas.
-    // Boletos: o 1º fica na parcela 1/N, o 2º vai para a 2/N e assim por diante (o arquivo é movido, não copiado).
-    // Pedido e nota fiscal: cada parcela recebe sua cópia (excluir o anexo de uma parcela não afeta as outras).
-    const copias: string[] = [];
-    try {
-      type Anexo = { kind: AttachmentKind; fileName: string; size: number; contentType: string | null; storageKey: string | null; data: Buffer | null };
-      const desmembrar: { a: (typeof accounts)[number]; parcelas: ParcelaConta[]; anexosPorParcela: Anexo[][]; boletos: string[] }[] = [];
-      for (const a of accounts) {
-        const parcelas = lerParcelas(a.parcelas);
-        if (parcelas.length < 2) continue;
-        const boletos = a.attachments.filter((x) => x.kind === "BOLETO").map((x) => x.id);
-        const anexosPorParcela: Anexo[][] = [];
-        for (let k = 1; k < parcelas.length; k++) {
-          const anexos: Anexo[] = [];
-          for (const x of a.attachments.filter((x) => x.kind !== "BOLETO")) {
-            const storageKey = x.storageKey ? await copiarPdf(x.storageKey) : null;
-            if (storageKey) copias.push(storageKey);
-            anexos.push({ kind: x.kind, fileName: x.fileName, size: x.size, contentType: x.contentType, storageKey, data: storageKey ? null : x.data });
-          }
-          anexosPorParcela.push(anexos);
-        }
-        desmembrar.push({ a, parcelas, anexosPorParcela, boletos });
-      }
-
-      const criadas = await prisma.$transaction(async (tx) => {
-        const revisao = { status: "APROVADA" as const, reviewedById: user.id, reviewedAt: new Date(), rejectionReason: null };
-        const res = await tx.account.updateMany({ where: { id: { in: accounts.map((a) => a.id) }, status: "PENDENTE" }, data: revisao });
-        if (res.count !== accounts.length) throw new UserError("Algumas contas foram alteradas por outra pessoa. Tente novamente.");
-        let criadas = 0;
-        for (const { a, parcelas, anexosPorParcela, boletos } of desmembrar) {
-          const n = parcelas.length;
-          const data = (k: number) => ({
-            description: `${a.description} (${k + 1}/${n})`,
-            amount: parcelas[k].amount,
-            dueDate: new Date(parcelas[k].dueDate + "T00:00:00.000Z"),
-          });
-          await tx.account.update({ where: { id: a.id }, data: { ...data(0), parcelas: Prisma.DbNull, parcelamentoId: a.id } });
-          for (let k = 1; k < n; k++) {
-            await tx.account.create({
-              data: {
-                ...data(k),
-                ...revisao,
-                supplierId: a.supplierId,
-                categoryId: a.categoryId,
-                paymentMethodId: a.paymentMethodId,
-                pixKey: a.pixKey,
-                notes: a.notes,
-                createdById: a.createdById,
-                createdAt: a.createdAt,
-                parcelamentoId: a.id,
-                attachments: {
-                  create: anexosPorParcela[k - 1],
-                  ...(boletos[k] ? { connect: { id: boletos[k] } } : {}),
-                },
-              },
-            });
-            criadas++;
-          }
-        }
-        return criadas;
-      }, { timeout: 30000 });
-
-      return `${accounts.length} conta(s) aprovada(s).` +
-        (desmembrar.length ? ` ${desmembrar.length} parcelada(s), desmembrada(s) em ${desmembrar.length + criadas} conta(s) a pagar.` : "");
-    } catch (e) {
-      await removerPdfs(copias);
-      throw e;
-    }
+    // Conta parcelada continua uma conta só, com o plano de parcelas: na janela "Anexar" ficam definidos quantidade,
+    // vencimentos, valores e boletos, e só ao enviar para pagamento ela é desmembrada em uma conta por parcela.
+    const res = await prisma.account.updateMany({
+      where: { id: { in: accounts.map((a) => a.id) }, status: "PENDENTE" },
+      data: { status: "APROVADA", reviewedById: user.id, reviewedAt: new Date(), rejectionReason: null },
+    });
+    if (res.count !== accounts.length) throw new UserError("Algumas contas foram alteradas por outra pessoa. Tente novamente.");
+    return `${accounts.length} conta(s) aprovada(s).`;
   });
 }
 
@@ -773,16 +1068,140 @@ export async function enviarParaPagamento(formData: FormData) {
       throw new UserError("Você não tem permissão para enviar contas para pagamento.");
     const selecionadas = [...ids(formData), ...(formData.get("id") ? [String(formData.get("id"))] : [])];
     if (!selecionadas.length) throw new UserError("Selecione ao menos uma conta.");
-    const res = await prisma.account.updateMany({
+    const accounts = await prisma.account.findMany({
       where: { id: { in: selecionadas }, status: "APROVADA", sentToPaymentAt: null },
-      data: { sentToPaymentById: user.id, sentToPaymentAt: new Date() },
+      include: {
+        attachments: { select: { id: true, kind: true, fileName: true, size: true, contentType: true, storageKey: true, data: true }, orderBy: { createdAt: "asc" } },
+      },
     });
-    if (!res.count) throw new UserError("A conta não está aguardando envio para pagamento (pode já ter sido enviada).");
-    return res.count > 1 ? `${res.count} contas enviadas para pagamento.` : "Conta enviada para pagamento.";
+    if (!accounts.length) throw new UserError("A conta não está aguardando envio para pagamento (pode já ter sido enviada).");
+
+    // Conta parcelada (plano definido na janela "Anexar"): ao enviar, vira uma conta por parcela, cada uma com seu
+    // vencimento, valor e boleto; nota fiscal e pedido: cada parcela recebe sua cópia.
+    // A própria conta vira a 1ª parcela (pela data de vencimento) e as demais são criadas já enviadas para pagamento.
+    const copias: string[] = [];
+    try {
+      type Anexo = { kind: AttachmentKind; fileName: string; size: number; contentType: string | null; storageKey: string | null; data: Buffer | null };
+      const desmembrar: { a: (typeof accounts)[number]; parcelas: ParcelaConta[]; boletos: (string | undefined)[]; anexosPorParcela: Anexo[][] }[] = [];
+      for (const a of accounts) {
+        if (a.parcelamentoId) continue; // já desmembrada antes
+        const parcelas = [...lerParcelas(a.parcelas)].sort((x, y) => x.dueDate.localeCompare(y.dueDate));
+        if (parcelas.length < 2) continue;
+        const boletos = boletosDoPlano(parcelas, a.attachments.filter((x) => x.kind === "BOLETO")).map((b) => b?.id);
+        const anexosPorParcela: Anexo[][] = [];
+        for (let k = 1; k < parcelas.length; k++) {
+          const anexos: Anexo[] = [];
+          for (const x of a.attachments.filter((x) => x.kind === "NOTA_FISCAL" || x.kind === "PEDIDO")) {
+            const storageKey = x.storageKey ? await copiarPdf(x.storageKey) : null;
+            if (storageKey) copias.push(storageKey);
+            anexos.push({ kind: x.kind, fileName: x.fileName, size: x.size, contentType: x.contentType, storageKey, data: storageKey ? null : x.data });
+          }
+          anexosPorParcela.push(anexos);
+        }
+        desmembrar.push({ a, parcelas, boletos, anexosPorParcela });
+      }
+
+      const criadas = await prisma.$transaction(async (tx) => {
+        const envio = { sentToPaymentById: user.id, sentToPaymentAt: new Date() };
+        const res = await tx.account.updateMany({ where: { id: { in: accounts.map((a) => a.id) }, status: "APROVADA", sentToPaymentAt: null }, data: envio });
+        if (res.count !== accounts.length) throw new UserError("Algumas contas foram alteradas por outra pessoa. Tente novamente.");
+        let criadas = 0;
+        for (const { a, parcelas, boletos, anexosPorParcela } of desmembrar) {
+          const n = parcelas.length;
+          const base = descricaoSemParcela(a.description);
+          const data = (k: number) => ({
+            description: `${base} (${k + 1}/${n})`,
+            amount: parcelas[k].amount,
+            dueDate: new Date(parcelas[k].dueDate + "T00:00:00.000Z"),
+          });
+          await tx.account.update({ where: { id: a.id }, data: { ...data(0), parcelas: Prisma.DbNull, parcelamentoId: a.id } });
+          for (let k = 1; k < n; k++) {
+            const boleto = boletos[k];
+            await tx.account.create({
+              data: {
+                ...data(k),
+                ...envio,
+                status: "APROVADA",
+                reviewedById: a.reviewedById,
+                reviewedAt: a.reviewedAt,
+                supplierId: a.supplierId,
+                categoryId: a.categoryId,
+                paymentMethodId: a.paymentMethodId,
+                pixKey: a.pixKey,
+                notes: a.notes,
+                purchaseOrderId: a.purchaseOrderId,
+                createdById: a.createdById,
+                createdAt: a.createdAt,
+                parcelamentoId: a.id,
+                // O boleto da parcela é movido (não copiado) para a conta dela.
+                attachments: { create: anexosPorParcela[k - 1], ...(boleto ? { connect: { id: boleto } } : {}) },
+              },
+            });
+            criadas++;
+          }
+        }
+        return criadas;
+      }, { timeout: 30000 });
+
+      return (accounts.length > 1 ? `${accounts.length} contas enviadas para pagamento.` : "Conta enviada para pagamento.") +
+        (desmembrar.length ? ` ${desmembrar.length} parcelada(s), dividida(s) em ${desmembrar.length + criadas} parcelas.` : "");
+    } catch (e) {
+      await removerPdfs(copias);
+      throw e;
+    }
   });
 }
 
 /* ---------- 3. pagar e dar baixa no caixa ---------- */
+
+/**
+ * Pagamentos → A pagar: o administrador altera o valor ou o vencimento de uma parcela/conta já enviada para pagamento
+ * (clicando sobre o valor ou a data). A alteração fica no histórico ("Obs") da conta.
+ */
+export async function alterarParcelaAPagar(formData: FormData) {
+  // Volta para a mesma tela de Pagamentos (com os filtros), sem as mensagens anteriores.
+  const pedida = String(formData.get("volta") ?? "");
+  const volta = /^\/pagamentos(\?|$)/.test(pedida) && !pedida.includes("//")
+    ? pedida.replace(/([?&])(ok|erro)=[^&]*&?/g, "$1").replace(/[?&]$/, "")
+    : "/pagamentos";
+  await run(volta, volta, async () => {
+    const user = await requireUser();
+    if (!can(user, "ADMIN")) throw new UserError("Só o administrador pode alterar o valor ou o vencimento.");
+    const acc = await prisma.account.findUnique({ where: { id: String(formData.get("id") ?? "") } });
+    if (!acc) throw new UserError("Conta não encontrada.");
+    if (acc.status !== "APROVADA") throw new UserError(`Conta #${acc.code} não está mais a pagar (pode já ter sido paga).`);
+
+    const mudancas: AlteracaoConta[] = [];
+    const data: Prisma.AccountUpdateManyMutationInput = {};
+    const valor = formData.get("amount");
+    if (valor !== null) {
+      const amount = parseMoney(String(valor));
+      if (!(amount > 0)) throw new UserError("Informe um valor maior que zero.");
+      if (Math.round(amount * 100) !== Math.round(Number(acc.amount) * 100)) {
+        data.amount = amount;
+        mudancas.push({ campo: "Valor", de: brl(acc.amount), para: brl(amount) });
+      }
+    }
+    const venc = formData.get("dueDate");
+    if (venc !== null) {
+      const texto = String(venc);
+      const dueDate = new Date(texto + "T00:00:00.000Z");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(texto) || Number.isNaN(dueDate.getTime())) throw new UserError("Vencimento inválido.");
+      if (dueDate.getTime() !== acc.dueDate.getTime()) {
+        data.dueDate = dueDate;
+        mudancas.push({ campo: "Vencimento", de: dateBR(acc.dueDate), para: dateBR(dueDate) });
+      }
+    }
+    if (!mudancas.length) throw new UserError("Nenhuma alteração feita.");
+
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.account.updateMany({ where: { id: acc.id, status: "APROVADA" }, data });
+      if (!res.count) throw new UserError(`Conta #${acc.code} foi paga por outra pessoa e não pode mais ser alterada.`);
+      await tx.accountEdit.create({ data: { accountId: acc.id, userId: user.id, changes: mudancas } });
+    });
+    return `Conta #${acc.code}: ${mudancas.map((m) => `${m.campo.toLowerCase()} alterado para ${m.para}`).join(" e ")}.`;
+  });
+}
 
 export async function pagar(formData: FormData) {
   await run("/pagamentos", "/pagamentos", async () => {
@@ -835,6 +1254,59 @@ export async function pagar(formData: FormData) {
       { timeout: 30000 },
     ));
     return `${selected.length} conta(s) paga(s) e baixada(s) no caixa.`;
+  });
+}
+
+/**
+ * Pagamentos → Pagas: estorna o pagamento de uma conta. Ela volta para "A pagar" (aprovada e enviada para pagamento),
+ * o valor volta para o caixa (lançamento de entrada "Estorno do pagamento") e o pagamento desfeito
+ * fica como observação no histórico ("Obs"), junto com o motivo. O comprovante anexado é mantido.
+ * Só com a permissão "Estornar" (ou administrador).
+ */
+export async function estornarPagamento(formData: FormData) {
+  const volta = "/pagamentos?aba=pagas";
+  await run(volta, volta, async () => {
+    const user = await requirePermission("ESTORNAR");
+    const motivo = String(formData.get("motivo") ?? "").trim();
+    if (motivo.length < 3) throw new UserError("Informe o motivo do estorno do pagamento.");
+    const acc = await prisma.account.findUnique({
+      where: { id: String(formData.get("id") ?? "") },
+      include: { cashMovement: true, cashRegister: { select: { name: true } } },
+    });
+    if (!acc) throw new UserError("Conta não encontrada.");
+    if (acc.status !== "PAGA") throw new UserError(`Conta #${acc.code} não está paga.`);
+
+    const nota =
+      `Pagamento estornado. Motivo: ${motivo}. ` +
+      `Tinha sido paga em ${dateTimeBR(acc.paidAt)}${acc.cashRegister ? ` pelo caixa ${acc.cashRegister.name}` : ""}` +
+      `${acc.paymentReference ? ` (referência: ${acc.paymentReference})` : ""}. Voltou para a pagar.`;
+
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.account.updateMany({
+        where: { id: acc.id, status: "PAGA" },
+        data: { status: "APROVADA", paidById: null, paidAt: null, paymentReference: null, cashRegisterId: null },
+      });
+      if (!res.count) throw new UserError(`Conta #${acc.code} foi alterada por outra pessoa. Tente novamente.`);
+
+      const mov = acc.cashMovement;
+      if (mov) {
+        // A saída continua no extrato do caixa (sem o vínculo com a conta, que poderá ser paga de novo)
+        // e o valor volta ao caixa com um lançamento de entrada.
+        await tx.cashMovement.update({ where: { id: mov.id }, data: { accountId: null } });
+        await tx.cashRegister.update({ where: { id: mov.cashRegisterId }, data: { balance: { increment: mov.amount } } });
+        await tx.cashMovement.create({
+          data: {
+            type: "ENTRADA",
+            amount: mov.amount,
+            description: `Estorno do pagamento #${acc.code} — ${acc.description}`,
+            cashRegisterId: mov.cashRegisterId,
+            userId: user.id,
+          },
+        });
+      }
+      await tx.accountNote.create({ data: { accountId: acc.id, userId: user.id, text: nota } });
+    });
+    return `Pagamento estornado: conta #${acc.code} voltou para a pagar${acc.cashMovement ? ` e ${brl(acc.cashMovement.amount)} voltou para o caixa` : ""}.`;
   });
 }
 
@@ -1147,7 +1619,19 @@ export async function criarOrdemCompra(formData: FormData) {
  * Telas que mostram contas fora da tela Contas (abas Aprovar de Contas e de Ordens; Em cotação e Rejeitadas de Ordens):
  * quem age nelas continua nelas.
  */
-const TELAS_APROVACAO = ["/contas?status=PENDENTE", "/ordens?status=PENDENTE", "/ordens?status=APROVADA", "/ordens?status=REJEITADA"];
+const TELAS_APROVACAO = [
+  "/contas?status=PENDENTE",
+  "/ordens?status=PENDENTE",
+  "/ordens?status=APROVADA",
+  "/ordens?status=REJEITADA",
+  // Filtros "Enviar para pagamento" / "Enviadas para pagamento" das contas aprovadas.
+  "/contas?status=APROVADA&envio=enviar",
+  "/contas?status=APROVADA&envio=enviadas",
+  "/ordens?status=APROVADA&envio=enviar",
+  "/ordens?status=APROVADA&envio=enviadas",
+  // Pagamentos → Pagas (anexos de conta paga).
+  "/pagamentos?aba=pagas",
+];
 /** Tela de aprovação pedida no campo `campo` do formulário, ou `padrao` se não for uma delas. */
 function telaAprovacao(formData: FormData, padrao: string, campo = "volta") {
   const v = String(formData.get(campo) ?? "");
@@ -1365,18 +1849,15 @@ export async function aprovarCotacao(formData: FormData) {
     const parcelas: ParcelaConta[] = lista.length >= 2 ? lista : [{ amount: Number(quote.amount), dueDate: quote.dueDate.toISOString().slice(0, 10) }];
     const n = parcelas.length;
 
-    // Cópia da proposta para cada conta (excluir o anexo de uma conta não afeta as outras).
+    // Cópia da proposta para a conta (como pedido). Parcelada: a conta guarda o plano de parcelas e só é dividida
+    // ao ser enviada para pagamento (até lá, parcelas, vencimentos, valores e boletos são ajustados em "Anexar").
     const copias: string[] = [];
     try {
-      const anexosPorConta: { kind: "PEDIDO"; fileName: string; size: number; contentType: string | null; storageKey: string }[][] = [];
-      for (let k = 0; k < n; k++) {
-        const anexos = [];
-        for (const a of quote.attachments) {
-          const storageKey = await copiarPdf(a.storageKey);
-          copias.push(storageKey);
-          anexos.push({ kind: "PEDIDO" as const, fileName: a.fileName, size: a.size, contentType: a.contentType, storageKey });
-        }
-        anexosPorConta.push(anexos);
+      const anexos: { kind: "PEDIDO"; fileName: string; size: number; contentType: string | null; storageKey: string }[] = [];
+      for (const a of quote.attachments) {
+        const storageKey = await copiarPdf(a.storageKey);
+        copias.push(storageKey);
+        anexos.push({ kind: "PEDIDO" as const, fileName: a.fileName, size: a.size, contentType: a.contentType, storageKey });
       }
 
       await prisma.$transaction(async (tx) => {
@@ -1386,39 +1867,32 @@ export async function aprovarCotacao(formData: FormData) {
         if (!fechou.count || !aprovou.count) throw new UserError("A ordem de compra foi alterada por outra pessoa. Tente novamente.");
         await tx.quote.updateMany({ where: { purchaseOrderId: oc.id, id: { not: quote.id }, status: "PENDENTE" }, data: { status: "DESCARTADA" } });
 
-        // Parcelada: as contas compartilham o parcelamentoId (o id da 1ª), como no lançamento normal.
-        let parcelamentoId: string | null = null;
-        for (let k = 0; k < n; k++) {
-          const conta: { id: string } = await tx.account.create({
-            data: {
-              description: `OC #${oc.code} — ${oc.description}${n > 1 ? ` (${k + 1}/${n})` : ""}`,
-              supplierId: quote.supplierId,
-              categoryId: oc.categoryId,
-              paymentMethodId: quote.paymentMethodId,
-              pixKey: quote.pixKey,
-              amount: parcelas[k].amount,
-              dueDate: new Date(parcelas[k].dueDate + "T00:00:00.000Z"),
-              notes: [oc.notes, quote.notes].filter(Boolean).join("\n") || null,
-              status: "APROVADA",
-              createdById: oc.createdById,
-              reviewedById: user.id,
-              reviewedAt: agora,
-              purchaseOrderId: oc.id,
-              parcelamentoId,
-              attachments: { create: anexosPorConta[k] },
-            },
-          });
-          if (n > 1 && k === 0) {
-            parcelamentoId = conta.id;
-            await tx.account.update({ where: { id: conta.id }, data: { parcelamentoId } });
-          }
-        }
+        const ordenadas = [...parcelas].sort((x, y) => x.dueDate.localeCompare(y.dueDate));
+        await tx.account.create({
+          data: {
+            description: `OC #${oc.code} — ${oc.description}`,
+            supplierId: quote.supplierId,
+            categoryId: oc.categoryId,
+            paymentMethodId: quote.paymentMethodId,
+            pixKey: quote.pixKey,
+            amount: ordenadas.reduce((soma, p) => soma + Math.round(p.amount * 100), 0) / 100,
+            dueDate: new Date(ordenadas[0].dueDate + "T00:00:00.000Z"),
+            parcelas: n > 1 ? (ordenadas as Prisma.InputJsonValue) : Prisma.DbNull,
+            notes: [oc.notes, quote.notes].filter(Boolean).join("\n") || null,
+            status: "APROVADA",
+            createdById: oc.createdById,
+            reviewedById: user.id,
+            reviewedAt: agora,
+            purchaseOrderId: oc.id,
+            attachments: { create: anexos },
+          },
+        });
       }, { timeout: 30000 });
     } catch (e) {
       await removerPdfs(copias);
       throw e;
     }
-    return `Cotação aprovada: ordem de compra #${oc.code} concluída e ${n > 1 ? `${n} contas aprovadas` : "conta aprovada"}. Use "Enviar para pagamento" para liberar o pagamento.`;
+    return `Cotação aprovada: ordem de compra #${oc.code} concluída e conta aprovada${n > 1 ? ` (${n} parcelas)` : ""}. Confira parcelas e boletos em "Anexar" e use "Enviar para pagamento" para liberar o pagamento.`;
   });
 }
 

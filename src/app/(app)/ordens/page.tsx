@@ -14,9 +14,10 @@ import { TabelaContas } from "@/components/TabelaContas";
 import { podeVerAba } from "@/lib/telas";
 import { LancarContasModal } from "@/components/LancarContasModal";
 import { buscarOrdensEmCotacao, OrdensEmCotacao } from "@/components/OrdensEmCotacao";
+import { AreaBusca } from "@/components/AreaBusca";
 
 /** Lista das ordens de compra, por situação. */
-export default async function Ordens({ searchParams }: { searchParams: { status?: string } }) {
+export default async function Ordens({ searchParams }: { searchParams: { status?: string; envio?: string } }) {
   const user = await requireUser();
   exigirTela(user, "ORDENS_COMPRA");
   const status = (searchParams.status && searchParams.status in STATUS_ORDEM ? searchParams.status : "TODAS") as StatusOrdem | "TODAS";
@@ -74,6 +75,17 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
   const abaCotacao = status === "APROVADA";
   const ordensCotacao = abaCotacao ? await buscarOrdensEmCotacao() : [];
 
+  // Aba "Em cotação": as contas aprovadas abaixo das ordens são filtradas por "Enviar para pagamento" (padrão)
+  // ou "Enviadas para pagamento".
+  const filtroEnvio = abaCotacao && mostraContas("APROVADA");
+  const enviadas = searchParams.envio === "enviadas";
+  const [qtdEnviar, qtdEnviadas] = filtroEnvio
+    ? await Promise.all([
+        prisma.account.count({ where: { status: "APROVADA", sentToPaymentAt: null } }),
+        prisma.account.count({ where: { status: "APROVADA", sentToPaymentAt: { not: null } } }),
+      ])
+    : [0, 0];
+
   // Listas do modal "Lançar contas" (só para quem lança).
   const lanca = can(user, "LANCAR");
   const [fornecedoresLanc, categoriasLanc, formasLanc] = lanca
@@ -95,9 +107,6 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
           </div>
         )}
       </div>
-      <p className="mb-4 text-sm text-muted">
-        A ordem de compra é aprovada, recebe as cotações dos fornecedores e, quando uma cotação é aprovada, vira conta a pagar já aprovada.
-      </p>
 
       <AcoesContasProvider>
         <div className="mb-3 flex flex-wrap gap-2 text-sm">
@@ -109,6 +118,17 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
         </div>
       </AcoesContasProvider>
 
+      <AreaBusca
+        placeholder="Buscar por número, descrição, fornecedor, valor…"
+        aoLado={
+          filtroEnvio && (
+            <>
+              <AbaAcao href="/ordens?status=APROVADA&envio=enviar" ativa={!enviadas}>Enviar para pagamento ({qtdEnviar})</AbaAcao>
+              <AbaAcao href="/ordens?status=APROVADA&envio=enviadas" ativa={enviadas} cor={enviadas ? "border-sky-200 bg-sky-50 text-sky-800" : undefined}>✓ Enviadas para pagamento ({qtdEnviadas})</AbaAcao>
+            </>
+          )
+        }
+      >
       {abaAprovar ? (
         <AcoesContasProvider>
           <SecoesAprovacaoOrdens user={user} volta="/ordens?status=PENDENTE" />
@@ -156,7 +176,7 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
             {ordens.map((o) => {
               const aprovada = o.quotes.find((q) => q.status === "APROVADA");
               return (
-                <tr key={o.id} className="hover:bg-paper">
+                <tr key={o.id} data-busca className="hover:bg-paper">
                   <td className="td text-muted"><Link href={`/ordens/${o.id}`} className="hover:underline">{o.code}</Link></td>
                   <td className="td">
                     <Observacoes
@@ -229,11 +249,17 @@ export default async function Ordens({ searchParams }: { searchParams: { status?
       {/* Em cotação / Rejeitadas: abaixo das ordens, as contas aprovadas / rejeitadas (separadas, como em Aprovar). */}
       {mostraContas(status) && (
         <div className="mt-6">
-          <TabelaContas user={user} where={{ status: status as "APROVADA" | "REJEITADA" }} titulo="Contas" voltaTela={volta} />
+          <TabelaContas
+            user={user}
+            where={{ status: status as "APROVADA" | "REJEITADA", ...(filtroEnvio ? { sentToPaymentAt: enviadas ? { not: null } : null } : {}) }}
+            titulo={filtroEnvio ? (enviadas ? "Contas enviadas para pagamento" : "Contas a enviar para pagamento") : "Contas"}
+            voltaTela={filtroEnvio ? `/ordens?status=APROVADA&envio=${enviadas ? "enviadas" : "enviar"}` : volta}
+          />
         </div>
       )}
       </AcoesContasProvider>
       )}
+      </AreaBusca>
     </div>
   );
 }

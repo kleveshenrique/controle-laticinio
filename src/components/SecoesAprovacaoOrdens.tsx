@@ -4,6 +4,7 @@ import { can } from "@/lib/auth";
 import { dateTimeBR } from "@/lib/format";
 import { AcoesOrdem } from "@/components/AcoesOrdem";
 import { buscarOrdensEmCotacao, OrdensEmCotacao } from "@/components/OrdensEmCotacao";
+import { TextoResumido } from "@/components/TextoResumido";
 
 type Usuario = { id: string; permissions: string[] };
 
@@ -45,12 +46,12 @@ export async function SecoesAprovacaoOrdens({ user, volta }: { user: Usuario; vo
             </thead>
             <tbody className="divide-y divide-line">
               {ordensPendentes.map((o) => (
-                <tr key={o.id}>
+                <tr key={o.id} data-busca>
                   <td className="td text-muted"><Link href={`/ordens/${o.id}`} className="hover:underline">{o.code}</Link></td>
                   <td className="td">
                     <Link href={`/ordens/${o.id}`} className="text-sm font-medium hover:underline">{o.description}</Link>
                     <div className="text-xs text-muted">{o.category.name}</div>
-                    {o.notes && <div className="whitespace-pre-wrap text-xs text-muted">{o.notes}</div>}
+                    {o.notes && <div className="text-xs text-muted"><TextoResumido texto={o.notes} titulo={`Observação da ordem de compra #${o.code}`} /></div>}
                   </td>
                   <td className="td text-xs text-muted">{o.createdBy.name}<div>{dateTimeBR(o.createdAt)}</div></td>
                   <td className="td">

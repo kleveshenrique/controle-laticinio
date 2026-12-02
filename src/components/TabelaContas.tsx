@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { Observacoes, type EventoConta } from "@/components/Observacoes";
 import { SeloParcelamento } from "@/components/SeloParcelamento";
-import { codigosParcelamento, comNotasDaPrimeiraParcela, parcelasAtivas } from "@/lib/parcelamento";
+import { codigosParcelamento, comNotasDaPrimeiraParcela, parcelasAtivas, parcelasComBoletos } from "@/lib/parcelamento";
 import { prisma } from "@/lib/db";
 import { can } from "@/lib/auth";
 import { brl, dateBR, dateTimeBR, formaPagamentoTexto, lerParcelas } from "@/lib/format";
@@ -40,10 +40,12 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
   const colunas = comPagamento ? 9 : 6;
 
   // Código (#) da conta original de cada parcela, mostrado no selo "Parcelamento #12 · 2/3".
-  const [parcelamentos, anexosExibidos, ativas] = await Promise.all([
+  const [parcelamentos, anexosExibidos, ativas, parcelasDe] = await Promise.all([
     codigosParcelamento(contas),
     comNotasDaPrimeiraParcela(contas),
     parcelasAtivas(contas),
+    // Parcelas (com vencimento e boleto) para a janela "Anexar" das contas aprovadas/pagas.
+    parcelasComBoletos(contas.filter((c) => c.status === "APROVADA" || c.status === "PAGA")),
   ]);
 
   type Conta = (typeof contas)[number];
@@ -95,7 +97,7 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
               // Parcelas de uma conta parcelada: selo "Parcelamento #12 · 2/3" com o código da conta principal.
               const codigo = a.parcelamentoId ? parcelamentos.get(a.parcelamentoId) : undefined;
               return (
-              <tr key={a.id}>
+              <tr key={a.id} data-busca>
                 <td className="td text-muted">{a.code}</td>
                 <td className="td">{dateBR(a.dueDate)}</td>
                 <td className="td">
@@ -111,7 +113,7 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                         <Anexos className="" anexos={anexosExibidos(a, a.attachments)} />
                         {((a.status === "APROVADA" && can(user, "LANCAR")) || (a.status === "PAGA" && admin)) && (
                           <div className="ml-auto">
-                            <GerenciarAnexos id={a.id} code={a.code} status={a.status} anexos={a.attachments} admin={admin} primeiraParcela={!a.parcelamentoId || a.parcelamentoId === a.id} voltaTela={voltaTela} />
+                            <GerenciarAnexos id={a.id} code={a.code} status={a.status} anexos={a.attachments} admin={admin} parcelas={parcelasDe(a)} voltaTela={voltaTela} />
                           </div>
                         )}
                       </>
@@ -138,6 +140,15 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                       Enviar para pagamento
                     </BotaoAcaoConta>
                   )}
+                  {/* Já enviada: no lugar do botão, a indicação (com quem enviou e quando, ao passar o mouse). */}
+                  {a.status === "APROVADA" && a.sentToPaymentAt && (
+                    <span
+                      className="btn cursor-default whitespace-nowrap border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-50"
+                      title={`Enviada para pagamento${a.sentToPaymentBy ? ` por ${a.sentToPaymentBy.name}` : ""} em ${dateTimeBR(a.sentToPaymentAt)}`}
+                    >
+                      ✓ Enviada para pagamento
+                    </span>
+                  )}
                   {a.status === "PENDENTE" && aprovador && (
                     <AcoesAprovacao
                       id={a.id}
@@ -148,7 +159,8 @@ export async function TabelaContas({ user, where, titulo, voltaTela }: { user: U
                       voltaTela={voltaTela}
                     />
                   )}
-                  {(((a.status === "PENDENTE" || a.status === "REJEITADA") && dono) || (a.status === "APROVADA" && editaAprovada)) && (
+                  {/* Aprovada já enviada para pagamento: editar/excluir só o administrador. */}
+                  {(((a.status === "PENDENTE" || a.status === "REJEITADA") && dono) || (a.status === "APROVADA" && (a.sentToPaymentAt ? admin : editaAprovada))) && (
                     <div className="flex justify-end gap-2">
                       {(a.status === "PENDENTE" || a.status === "REJEITADA" || a.status === "APROVADA") && (
                         <EditarConta

@@ -7,6 +7,7 @@ import { brl, dateBR, dateTimeBR, formaPagamentoTexto, lerParcelas, maskMoney } 
 import { AcoesCotacao } from "@/components/AcoesOrdem";
 import { IncluirCotacao } from "@/components/IncluirCotacao";
 import { EditarCotacao } from "@/components/EditarCotacao";
+import { TextoResumido } from "@/components/TextoResumido";
 
 type Usuario = { id: string; permissions: string[] };
 
@@ -85,7 +86,7 @@ export function OrdensEmCotacao({
         const podeAprovar = aprovador && (admin || o.createdById !== user.id);
         return (
           // name igual em todas: abrir uma linha fecha a outra (sanfona).
-          <details key={o.id} name="ordens-em-cotacao" className="group border-l-4 border-transparent open:border-brand-900 open:bg-brand-50">
+          <details key={o.id} data-busca name="ordens-em-cotacao" className="group border-l-4 border-transparent open:border-brand-900 open:bg-brand-50">
             <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 hover:bg-paper group-open:bg-brand-600 group-open:text-white group-open:hover:bg-brand-700 [&::-webkit-details-marker]:hidden">
               <span className="text-muted transition-transform group-open:rotate-90 group-open:text-white" aria-hidden>▸</span>
               <span className="text-sm text-muted group-open:text-white/80">#{o.code}</span>
@@ -95,7 +96,7 @@ export function OrdensEmCotacao({
                   {o.category.name} · criada por {o.createdBy.name} em {dateTimeBR(o.createdAt)}
                   {o.reviewedBy && o.reviewedAt && <> · aprovada por {o.reviewedBy.name} em {dateTimeBR(o.reviewedAt)}</>}
                 </span>
-                {o.notes && <span className="block whitespace-pre-wrap text-xs text-muted group-open:text-white/80">{o.notes}</span>}
+                {o.notes && <span className="block text-xs text-muted group-open:text-white/80"><TextoResumido texto={o.notes} titulo={`Observação da ordem de compra #${o.code}`} /></span>}
               </span>
               <span className="text-right text-sm">
                 <strong>{pendentes.length ? `${pendentes.length} cotação(ões)` : "Nenhuma cotação"}</strong>
@@ -117,7 +118,7 @@ export function OrdensEmCotacao({
                         <tr key={q.id}>
                           <td className="td">
                             <div className="text-sm font-medium"><span className="mr-1 text-muted">Cotação {i + 1} ·</span>{q.supplier.name}</div>
-                            {q.notes && <div className="whitespace-pre-wrap text-xs text-muted">{q.notes}</div>}
+                            {q.notes && <div className="text-xs text-muted"><TextoResumido texto={q.notes} titulo="Observação da cotação" /></div>}
                             {q.attachments.length > 0 && (
                               <div className="mt-1 flex flex-wrap gap-1.5">
                                 {q.attachments.map((a, k) => (

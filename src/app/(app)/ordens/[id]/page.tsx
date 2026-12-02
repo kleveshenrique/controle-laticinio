@@ -10,6 +10,7 @@ import { NovaCotacao } from "@/components/NovaCotacao";
 import { EditarCotacao } from "@/components/EditarCotacao";
 import { EditarExcluirOrdem } from "@/components/EditarExcluirOrdem";
 import { StatusBadge } from "@/components/StatusBadge";
+import { TextoResumido } from "@/components/TextoResumido";
 
 /** Detalhe da ordem de compra: aprovação, cotações e contas geradas. */
 export default async function Ordem({ params }: { params: { id: string } }) {
@@ -132,7 +133,7 @@ export default async function Ordem({ params }: { params: { id: string } }) {
                     <tr key={q.id} className={q.status === "APROVADA" ? "bg-brand-50/50" : ""}>
                       <td className="td">
                         <div className="text-sm font-medium"><span className="mr-1 text-muted">Cotação {i + 1} ·</span>{q.supplier.name}</div>
-                        {q.notes && <div className="whitespace-pre-wrap text-xs text-muted">{q.notes}</div>}
+                        {q.notes && <div className="text-xs text-muted"><TextoResumido texto={q.notes} titulo="Observação da cotação" /></div>}
                         {q.attachments.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1.5">
                             {q.attachments.map((a, i) => (
