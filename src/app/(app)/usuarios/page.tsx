@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { can, requireUser } from "@/lib/auth";
 import { PERMISSIONS, PERMISSION_LABEL } from "@/lib/permissions";
-import { ABAS_CONTAS, abaKey, TELAS, TODAS_TELAS } from "@/lib/telas";
+import { ABAS_CONTAS, abaKey, ACOES_PRODUCAO, TELAS, TODAS_TELAS } from "@/lib/telas";
 import { SubmitButton } from "@/components/SubmitButton";
 import { atualizarUsuario, criarUsuario } from "@/app/actions";
 
@@ -36,6 +36,10 @@ function TelaChecks({ selected = TODAS_TELAS }: { selected?: string[] }) {
       <div>
         <div className="mb-1 text-xs font-semibold text-muted">Abas da tela Contas</div>
         <div className="flex flex-wrap gap-x-4 gap-y-1">{ABAS_CONTAS.map((a) => check(abaKey(a.aba), a.label))}</div>
+      </div>
+      <div>
+        <div className="mb-1 text-xs font-semibold text-muted">Produção</div>
+        <div className="flex flex-wrap gap-x-4 gap-y-1">{ACOES_PRODUCAO.map((a) => check(a.key, a.label))}</div>
       </div>
       <p className="text-xs text-muted">A tela também exige a permissão correspondente acima (ex.: Categorias exige “Lançar contas”). Administrador vê tudo.</p>
     </div>

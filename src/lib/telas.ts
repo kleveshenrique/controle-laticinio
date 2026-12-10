@@ -13,6 +13,8 @@ const tem = (u: Usuario, p: PermissionName) => admin(u) || u.permissions.include
 
 export const TELAS = [
   { key: "PAINEL", href: "/", label: "Painel", requisito: () => true },
+  // Acesso controlado só pela marcação da tela no perfil do usuário (Usuários).
+  { key: "PRODUCAO", href: "/producao", label: "Produção", requisito: () => true },
   { key: "CONTAS", href: "/contas", label: "Contas", requisito: () => true },
   { key: "ORDENS_COMPRA", href: "/ordens", label: "Ordens de compra", requisito: (u: Usuario) => tem(u, "LANCAR") || tem(u, "APROVAR") },
   { key: "PAGAMENTOS", href: "/pagamentos", label: "Pagamentos", requisito: (u: Usuario) => tem(u, "PAGAR") },
@@ -33,7 +35,13 @@ export const ABAS_CONTAS = [
 export const abaKey = (aba: string) => `ABA_${aba}`;
 
 /** Todas as chaves válidas (usado para validar o formulário e liberar tudo por padrão). */
-export const TODAS_TELAS: string[] = [...TELAS.map((t) => t.key), ...ABAS_CONTAS.map((a) => abaKey(a.aba))];
+/** Ações extras da tela Produção, marcadas no perfil do usuário (gravadas em User.telas). */
+export const ACOES_PRODUCAO = [{ key: "PRODUCAO_REABRIR", label: "Reabrir ordem de produção concluída" }];
+
+export const TODAS_TELAS: string[] = [...TELAS.map((t) => t.key), ...ABAS_CONTAS.map((a) => abaKey(a.aba)), ...ACOES_PRODUCAO.map((a) => a.key)];
+
+/** Pode reabrir uma ordem de produção concluída? (Produção liberada + marcação no perfil; ADMIN sempre.) */
+export const podeReabrirProducao = (u: Usuario) => podeVerTela(u, "PRODUCAO") && (admin(u) || u.telas.includes("PRODUCAO_REABRIR"));
 
 export function podeVerTela(u: Usuario, key: TelaKey) {
   const tela = TELAS.find((t) => t.key === key)!;

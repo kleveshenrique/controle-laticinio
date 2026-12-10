@@ -84,6 +84,7 @@ model User {
   orderRejections         PurchaseOrderRejection[] @relation("OrderRejectedBy")
   orderRejectionsCanceled PurchaseOrderRejection[] @relation("OrderRejectionCanceledBy")
   orderNotes              PurchaseOrderNote[]
+  productionOrders        ProductionOrder[]
 }
 
 enum PersonType {
@@ -386,4 +387,85 @@ model PurchaseOrderNote {
   user          User          @relation(fields: [userId], references: [id])
 
   @@index([purchaseOrderId, createdAt])
+}
+
+enum ProductKind {
+  /// Produto acabado (o que é produzido).
+  ACABADO
+  /// Insumo consumido na produção.
+  INSUMO
+}
+
+enum ProductionStatus {
+  INICIADA
+  CONCLUIDA
+}
+
+/// Produto acabado ou insumo. Produtos acabados têm uma lista de insumos pré-configurada.
+model Product {
+  id        String      @id @default(cuid())
+  name      String      @unique
+  kind      ProductKind
+  /// Unidade de medida (kg, L, un...).
+  unit      String      @default("UN")
+  active    Boolean     @default(true)
+  createdAt DateTime    @default(now())
+
+  inputs           ProductInput[]        @relation("ProductInputs")
+  usedIn           ProductInput[]        @relation("InputUsedIn")
+  productionOrders ProductionOrder[]
+  consumptions     ProductionOrderItem[]
+}
+
+/// Insumo pré-configurado de um produto acabado.
+model ProductInput {
+  id        String @id @default(cuid())
+  productId String
+  inputId   String
+
+  product Product @relation("ProductInputs", fields: [productId], references: [id], onDelete: Cascade)
+  input   Product @relation("InputUsedIn", fields: [inputId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, inputId])
+}
+
+/// Ordem de produção de um produto acabado, com a quantidade consumida de cada insumo.
+model ProductionOrder {
+  id          String           @id @default(cuid())
+  number      String           @unique
+  productId   String
+  date        DateTime         @db.Date
+  status      ProductionStatus @default(INICIADA)
+  notes       String?
+  createdById String
+  createdAt   DateTime         @default(now())
+
+  product   Product               @relation(fields: [productId], references: [id])
+  createdBy User                  @relation(fields: [createdById], references: [id])
+  items     ProductionOrderItem[]
+
+  @@index([date])
+  @@index([status])
+}
+
+model ProductionOrderItem {
+  id                String  @id @default(cuid())
+  productionOrderId String
+  inputId           String
+  quantity          Decimal @db.Decimal(14, 3)
+
+  productionOrder ProductionOrder @relation(fields: [productionOrderId], references: [id], onDelete: Cascade)
+  input           Product         @relation(fields: [inputId], references: [id])
+
+  @@index([productionOrderId])
+}
+
+/// Unidades de medida dos produtos. Product.unit guarda a sigla.
+model Unit {
+  id        String   @id @default(cuid())
+  /// Nome por extenso (ex.: QUILOGRAMA).
+  name      String   @unique
+  /// Sigla (ex.: KG).
+  symbol    String   @unique
+  createdAt DateTime @default(now())
 }
