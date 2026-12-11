@@ -431,14 +431,18 @@ model ProductInput {
 
 /// Ordem de produção de um produto acabado, com a quantidade consumida de cada insumo.
 model ProductionOrder {
-  id          String           @id @default(cuid())
-  number      String           @unique
-  productId   String
-  date        DateTime         @db.Date
-  status      ProductionStatus @default(INICIADA)
-  notes       String?
-  createdById String
-  createdAt   DateTime         @default(now())
+  id             String           @id @default(cuid())
+  number         String           @unique
+  productId      String
+  date           DateTime         @db.Date
+  status         ProductionStatus @default(INICIADA)
+  notes          String?
+  /// Queijo produzido (kg), informado ao concluir a ordem.
+  producedKg     Decimal?         @db.Decimal(14, 3)
+  /// Peças produzidas, informadas ao concluir a ordem.
+  producedPieces Int?
+  createdById    String
+  createdAt      DateTime         @default(now())
 
   product   Product               @relation(fields: [productId], references: [id])
   createdBy User                  @relation(fields: [createdById], references: [id])

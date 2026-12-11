@@ -97,6 +97,8 @@ export default async function Painel() {
       ...(verOrcamentos ? { href: "/ordens?status=REJEITADA" } : {}),
     },
     contas("Vencidas", vencidas, orcVencidas, "VENCIDAS", "/contas?vencidas=1", VENCIDAS_CLS, vencidas._count > 0),
+    ...(pagasMes ? [contas("Pagas no mês", pagasMes, orcPagas, "PAGA", "/contas?status=PAGA", STATUS.PAGA.cls)] : []),
+    // Produção sempre por último.
     ...(producao
       ? [(() => {
           const n = (st: string) => producao.find((c) => c.status === st)?._count ?? 0;
@@ -110,7 +112,6 @@ export default async function Painel() {
           };
         })()]
       : []),
-    ...(pagasMes ? [contas("Pagas no mês", pagasMes, orcPagas, "PAGA", "/contas?status=PAGA", STATUS.PAGA.cls)] : []),
   ];
 
   return (

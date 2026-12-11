@@ -2,11 +2,19 @@ import Link from "next/link";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { exigirTela, requireUser } from "@/lib/auth";
-import { podeReabrirProducao } from "@/lib/telas";
+import { podeExcluirProducaoConcluida, podeReabrirProducao } from "@/lib/telas";
 import { dateBR, todayISO } from "@/lib/format";
 import { SubmitButton } from "@/components/SubmitButton";
 import { NovaOrdemProducao } from "@/components/NovaOrdemProducao";
+import { ConcluirOrdemProducao } from "@/components/ConcluirOrdemProducao";
+import { LinhaOrdemProducao } from "@/components/LinhaOrdemProducao";
+import { ExcluirOrdemProducao } from "@/components/ExcluirOrdemProducao";
 import { alterarStatusProducao, excluirOrdemProducao } from "@/app/producao-actions";
+
+/** Quantidade para exibição: "1.234,5". */
+const qtdBR = (v: unknown) => Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 3 });
+/** Quantidade para campo editável, sem separador de milhar: "1234,5". */
+const qtdCampo = (v: unknown) => Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 3, useGrouping: false });
 
 type SP = { status?: string; editar?: string; nova?: string; de?: string; ate?: string; erro?: string; ok?: string };
 
@@ -20,6 +28,7 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
   const user = await requireUser();
   exigirTela(user, "PRODUCAO");
   const reabrir = podeReabrirProducao(user);
+  const excluirConcluida = podeExcluirProducaoConcluida(user);
 
   // Sem "Todas": padrão é Iniciadas.
   const status = sp.status === "CONCLUIDA" ? "CONCLUIDA" : "INICIADA";
@@ -36,7 +45,11 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
       where,
       orderBy: [{ date: "desc" }, { createdAt: "desc" }],
       take: 200,
-      include: { product: true, createdBy: { select: { name: true } } },
+      include: {
+        product: true,
+        createdBy: { select: { name: true } },
+        items: { include: { input: { select: { id: true, name: true, unit: true } } }, orderBy: { input: { name: "asc" } } },
+      },
     }),
     prisma.product.findMany({
       where: { kind: "ACABADO", active: true },
@@ -154,12 +167,23 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
             {ordens.map((o) => {
               const st = STATUS_PRODUCAO[o.status];
               return (
-                <li key={o.id} className="space-y-2 p-4">
+                <LinhaOrdemProducao
+                  key={o.id}
+                  editavel={o.status === "INICIADA"}
+                  insumos={o.items.map((i) => ({ id: i.id, name: i.input.name, unit: i.input.unit, qtd: qtdBR(i.quantity), qtdCampo: qtdCampo(i.quantity) }))}
+                >
                   <div className="flex flex-wrap items-center gap-3">
                     <strong className="text-sm">Nº {o.number}</strong>
                     <span className="text-sm">{o.product.name}</span>
                     <span className="text-sm text-muted">{dateBR(o.date)}</span>
                     <span className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>{st.label}</span>
+                    {(o.producedKg != null || o.producedPieces != null) && (
+                      <span className="rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium">
+                        {o.producedKg != null && <>{qtdBR(o.producedKg)} kg</>}
+                        {o.producedKg != null && o.producedPieces != null && " · "}
+                        {o.producedPieces != null && <>{o.producedPieces.toLocaleString("pt-BR")} {o.producedPieces === 1 ? "peça" : "peças"}</>}
+                      </span>
+                    )}
                     <span className="text-xs text-muted">por {o.createdBy.name}</span>
                     <div className="ml-auto flex gap-2">
                       {o.status === "INICIADA" && (
@@ -167,14 +191,23 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
                           Editar
                         </Link>
                       )}
-                      {(o.status === "INICIADA" || reabrir) && (
+                      {o.status === "INICIADA" && (
+                        <ConcluirOrdemProducao
+                          id={o.id}
+                          numero={o.number}
+                          kgAnterior={o.producedKg != null ? qtdCampo(o.producedKg) : undefined}
+                          pecasAnterior={o.producedPieces != null ? String(o.producedPieces) : undefined}
+                        />
+                      )}
+                      {o.status === "CONCLUIDA" && reabrir && (
                       <form action={alterarStatusProducao}>
                         <input type="hidden" name="id" value={o.id} />
-                        <input type="hidden" name="status" value={o.status === "INICIADA" ? "CONCLUIDA" : "INICIADA"} />
-                        <SubmitButton className={o.status === "INICIADA" ? "btn btn-primary" : "btn"} pendingText="Salvando…">
-                          {o.status === "INICIADA" ? "Concluir" : "Reabrir"}
-                        </SubmitButton>
+                        <input type="hidden" name="status" value="INICIADA" />
+                        <SubmitButton className="btn" pendingText="Salvando…">Reabrir</SubmitButton>
                       </form>
+                      )}
+                      {o.status === "CONCLUIDA" && excluirConcluida && (
+                        <ExcluirOrdemProducao id={o.id} numero={o.number} produto={o.product.name} />
                       )}
                       {o.status === "INICIADA" && (
                         <form action={excluirOrdemProducao}>
@@ -185,7 +218,7 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
                     </div>
                   </div>
                   {o.notes && <p className="text-xs text-muted">{o.notes}</p>}
-                </li>
+                </LinhaOrdemProducao>
               );
             })}
           </ul>

@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { requireUser } from "@/lib/auth";
-import { podeReabrirProducao, podeVerTela } from "@/lib/telas";
+import { podeExcluirProducaoConcluida, podeReabrirProducao, podeVerTela } from "@/lib/telas";
 import { run } from "@/lib/action";
 import { UserError } from "@/lib/errors";
 
@@ -230,24 +230,71 @@ export async function atualizarOrdemProducao(fd: FormData) {
   });
 }
 
+/** Altera a quantidade de um insumo lançado numa ordem iniciada (edição direto na lista). */
+export async function atualizarQtdInsumoOrdem(
+  itemId: string,
+  valor: string,
+): Promise<{ ok: true; qtd: string; qtdCampo: string } | { ok: false; erro: string }> {
+  try {
+    await usuarioProducao();
+    const q = parseQtd(String(valor ?? ""));
+    if (q === null || Number.isNaN(q) || q <= 0) throw new UserError("Informe uma quantidade maior que zero.");
+    const item = await prisma.productionOrderItem.findUnique({ where: { id: itemId }, include: { productionOrder: true } });
+    if (!item) throw new UserError("Insumo não encontrado na ordem.");
+    if (item.productionOrder.status === "CONCLUIDA") throw new UserError("Ordem concluída não pode ser alterada. Reabra a ordem antes.");
+    await prisma.productionOrderItem.update({ where: { id: itemId }, data: { quantity: q } });
+    revalidatePath("/producao", "layout");
+    return {
+      ok: true,
+      qtd: q.toLocaleString("pt-BR", { maximumFractionDigits: 3 }),
+      qtdCampo: q.toLocaleString("pt-BR", { maximumFractionDigits: 3, useGrouping: false }),
+    };
+  } catch (e) {
+    if (e instanceof UserError) return { ok: false, erro: e.message };
+    throw e;
+  }
+}
+
+/** Conclui uma ordem iniciada, gravando o queijo produzido (kg) e o número de peças. */
+export async function concluirOrdemProducao(fd: FormData) {
+  const volta = voltar("/producao");
+  await run(volta, volta, async () => {
+    await usuarioProducao();
+    const id = String(fd.get("id") ?? "");
+    const kg = parseQtd(String(fd.get("producedKg") ?? ""));
+    const pecasTxt = String(fd.get("producedPieces") ?? "").trim().replace(/\./g, "");
+    const pecas = /^\d+$/.test(pecasTxt) ? Number(pecasTxt) : NaN;
+    if (kg === null || Number.isNaN(kg) || kg <= 0) throw new UserError("Informe a quantidade de queijo produzida (kg).");
+    if (!Number.isSafeInteger(pecas) || pecas <= 0) throw new UserError("Informe a quantidade de peças produzidas (número inteiro).");
+    const atual = await prisma.productionOrder.findUnique({ where: { id } });
+    if (!atual) throw new UserError("Ordem não encontrada.");
+    if (atual.status === "CONCLUIDA") throw new UserError(`Ordem nº ${atual.number} já está concluída.`);
+    await prisma.productionOrder.update({ where: { id }, data: { status: "CONCLUIDA", producedKg: kg, producedPieces: pecas } });
+    return `Ordem nº ${atual.number} concluída.`;
+  });
+}
+
 export async function alterarStatusProducao(fd: FormData) {
   const volta = voltar("/producao");
   await run(volta, volta, async () => {
     const user = await usuarioProducao();
-    const status = fd.get("status") === "CONCLUIDA" ? "CONCLUIDA" : "INICIADA";
-    if (status === "INICIADA" && !podeReabrirProducao(user)) throw new UserError("Você não tem permissão para reabrir ordens de produção.");
-    const o = await prisma.productionOrder.update({ where: { id: String(fd.get("id")) }, data: { status } });
-    return status === "CONCLUIDA" ? `Ordem nº ${o.number} concluída.` : `Ordem nº ${o.number} reaberta.`;
+    // Concluir exige kg e peças (concluirOrdemProducao); aqui só se reabre.
+    if (fd.get("status") === "CONCLUIDA") throw new UserError("Informe a quantidade produzida para concluir a ordem.");
+    if (!podeReabrirProducao(user)) throw new UserError("Você não tem permissão para reabrir ordens de produção.");
+    // Mantém kg e peças: vêm preenchidos no modal ao concluir de novo.
+    const o = await prisma.productionOrder.update({ where: { id: String(fd.get("id")) }, data: { status: "INICIADA" } });
+    return `Ordem nº ${o.number} reaberta.`;
   });
 }
 
 export async function excluirOrdemProducao(fd: FormData) {
   const volta = voltar("/producao");
   await run(volta, volta, async () => {
-    await usuarioProducao();
+    const user = await usuarioProducao();
     const o = await prisma.productionOrder.findUnique({ where: { id: String(fd.get("id")) } });
     if (!o) throw new UserError("Ordem não encontrada.");
-    if (o.status === "CONCLUIDA") throw new UserError("Reabra a ordem antes de excluí-la.");
+    if (o.status === "CONCLUIDA" && !podeExcluirProducaoConcluida(user))
+      throw new UserError("Você não tem permissão para excluir ordens de produção concluídas.");
     await prisma.productionOrder.delete({ where: { id: o.id } });
     return `Ordem nº ${o.number} excluída.`;
   });

@@ -36,12 +36,19 @@ export const abaKey = (aba: string) => `ABA_${aba}`;
 
 /** Todas as chaves válidas (usado para validar o formulário e liberar tudo por padrão). */
 /** Ações extras da tela Produção, marcadas no perfil do usuário (gravadas em User.telas). */
-export const ACOES_PRODUCAO = [{ key: "PRODUCAO_REABRIR", label: "Reabrir ordem de produção concluída" }];
+export const ACOES_PRODUCAO = [
+  { key: "PRODUCAO_REABRIR", label: "Reabrir ordem de produção concluída" },
+  { key: "PRODUCAO_EXCLUIR_CONCLUIDA", label: "Excluir ordem de produção concluída" },
+];
 
 export const TODAS_TELAS: string[] = [...TELAS.map((t) => t.key), ...ABAS_CONTAS.map((a) => abaKey(a.aba)), ...ACOES_PRODUCAO.map((a) => a.key)];
 
 /** Pode reabrir uma ordem de produção concluída? (Produção liberada + marcação no perfil; ADMIN sempre.) */
 export const podeReabrirProducao = (u: Usuario) => podeVerTela(u, "PRODUCAO") && (admin(u) || u.telas.includes("PRODUCAO_REABRIR"));
+
+/** Pode excluir uma ordem de produção concluída? (Produção liberada + marcação no perfil; ADMIN sempre.) */
+export const podeExcluirProducaoConcluida = (u: Usuario) =>
+  podeVerTela(u, "PRODUCAO") && (admin(u) || u.telas.includes("PRODUCAO_EXCLUIR_CONCLUIDA"));
 
 export function podeVerTela(u: Usuario, key: TelaKey) {
   const tela = TELAS.find((t) => t.key === key)!;
