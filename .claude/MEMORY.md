@@ -1,0 +1,364 @@
+# MEMORY.md — Controle Laticínio (Laticínio Beatriz)
+
+> Documento vivo do projeto. **Toda alteração de funcionalidade, regra de negócio, modelo de dados ou tela deve ser refletida aqui** (ver seção [Histórico de alterações](#14-histórico-de-alterações)).
+> Última revisão completa: 2026-12-12 (commit `ac7b66d`).
+
+---
+
+## 1. Visão geral
+
+Sistema web interno de gestão de um **laticínio** (fabricação de queijos), cobrindo:
+
+| Módulo | Objetivo |
+|---|---|
+| **Ordens de compra / Cotações** | Solicitar compras (insumos, serviços), aprovar a necessidade, receber cotações de fornecedores e aprovar a melhor. |
+| **Contas a pagar** | Lançar, aprovar, enviar para pagamento e pagar contas, com parcelamento, anexos (pedido, NF, boletos, comprovante) e histórico completo. |
+| **Pagamentos / Caixa** | Baixa das contas em caixas (saldo e extrato), estorno de pagamento, entradas/saídas avulsas. |
+| **Produção** | Cadastro de produtos acabados (queijos) e insumos (leite, coalho, sal, fermento…), ordens de produção com consumo de insumos e resultado (kg de queijo e nº de peças). |
+| **Cadastros** | Fornecedores (CNPJ/CPF com consulta automática à Receita e CEP), categorias (plano de contas gerencial), formas de pagamento, unidades de medida. |
+| **Usuários e acesso** | Permissões de ação + acesso por tela/aba + ações extras da produção. |
+
+Princípio central: **segregação de funções** — quem lança não aprova, quem aprova não paga (exceto ADMIN), e tudo fica registrado (quem/quando/motivo).
+
+---
+
+## 2. Stack e infraestrutura
+
+- **Next.js 14.2 (App Router)** + React 18 + TypeScript, **Server Actions** para todas as mutações.
+- **Tailwind CSS 3** (classes utilitárias + `btn`, `btn-primary` etc. em `src/app/globals.css`).
+- **PostgreSQL (Neon)** via **Prisma 5.22** (`previewFeatures = ["relationJoins"]`).
+- **Auth**: JWT HS256 (`jose`) em cookie `session` httpOnly (7 dias); senha com `bcryptjs`.
+- **Validação**: `zod` + validações manuais com `UserError`.
+- **Arquivos**: AWS S3 (bucket privado) via `@aws-sdk/client-s3`; o banco guarda só `storageKey`.
+- **APIs externas**: BrasilAPI / CNPJ.ws (CNPJ), ViaCEP / BrasilAPI (CEP).
+- Fuso de referência: `America/Fortaleza` (`todayISO`), datas `@db.Date` gravadas como `YYYY-MM-DDT00:00:00.000Z`.
+
+### Variáveis de ambiente (`.env.example`)
+`DATABASE_URL`, `AUTH_SECRET`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `AWS_REGION`, `S3_BUCKET`, `S3_PREFIX` (opcional, padrão `anexos`), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
+
+### Scripts npm
+| Script | O que faz |
+|---|---|
+| `dev` / `build` / `start` | Next (o build roda `prisma generate` antes). |
+| `db:migrate` / `db:deploy` | `prisma migrate dev` / `deploy`. |
+| `db:seed` | `prisma/seed.ts`: admin, plano de contas (`prisma/categorias.ts`), formas de pagamento e caixas (Caixa Principal, Bradesco, Brasil). |
+| `db:reset` | `scripts/resetar-banco.ts` — **apaga definitivamente** todos os PDFs do S3 (inclusive versões) e todos os dados, depois roda o seed. |
+| `db:categorias` | `scripts/cadastrar-categorias.ts` — cadastra/reativa o plano de contas sem resetar. |
+| `db:converter-ordens` | `scripts/converter-contas-em-ordens.ts` — migra contas antigas para o fluxo de ordens de compra. |
+| `db:studio` | Prisma Studio. |
+
+Outros scripts (`npx tsx --env-file=.env scripts/...`):
+- `migrar-anexos-s3.ts` — move PDFs antigos (coluna `data`) para o S3 (idempotente).
+- `verificar-s3.ts` — testa permissões S3 das credenciais (cria/apaga arquivo de teste).
+- `juntar-parcelas-aprovadas.ts` — junta parcelas divididas no fluxo antigo de volta em uma conta com plano de parcelas.
+- `produtos-maiusculas.ts` — converte nomes de produtos/insumos para maiúsculas.
+
+---
+
+## 3. Estrutura de pastas
+
+```
+prisma/
+  schema.prisma          modelo de dados
+  migrations/            histórico de migrations (ordem cronológica no nome)
+  seed.ts, categorias.ts seed e plano de contas gerencial
+scripts/                 manutenção/migração de dados (ver acima)
+src/
+  middleware.ts          bloqueia tudo sem JWT válido → /login
+  app/
+    actions.ts           server actions: sessão, contas, pagamentos, caixa, usuários, cadastros, ordens de compra, cotações
+    producao-actions.ts  server actions do módulo Produção
+    login/               tela de login
+    (app)/               telas autenticadas (layout com menu do topo)
+    anexos/[id]          rota GET: arquivo anexado a conta (S3 ou bytes legados)
+    anexos/cotacao/[id]  rota GET: arquivo de proposta de cotação
+    avatar/[id]          rota GET: foto do usuário (cache por ?v=<chave>)
+    api/cnpj/[cnpj]      rota GET: consulta CNPJ (logado)
+    api/cep/[cep]        rota GET: consulta CEP (logado)
+  components/            componentes React (client e server)
+  lib/                   regras compartilhadas (auth, telas, formatação, S3, parcelamento…)
+```
+
+---
+
+## 4. Modelo de dados (Prisma)
+
+### Enums
+- `Permission`: `LANCAR`, `APROVAR`, `PAGAR`, `CAIXA`, `ESTORNAR`, `ADMIN`.
+- `AccountStatus`: `PENDENTE` → `APROVADA` → `PAGA`; também `REJEITADA`, `CANCELADA`.
+- `PurchaseOrderStatus`: `PENDENTE` → `APROVADA` (em cotação) → `CONCLUIDA`; também `REJEITADA`, `CANCELADA`.
+- `QuoteStatus`: `PENDENTE`, `APROVADA`, `DESCARTADA` (outra cotação da ordem foi aprovada).
+- `MovementType`: `ENTRADA`, `SAIDA`.
+- `AttachmentKind`: `PEDIDO`, `NOTA_FISCAL`, `BOLETO`, `COMPROVANTE`.
+- `PersonType`: `CNPJ`, `CPF`.
+- `ProductKind`: `ACABADO` (o que é produzido, ex.: queijo), `INSUMO` (consumido na produção).
+- `ProductionStatus`: `INICIADA`, `CONCLUIDA`.
+
+### Modelos
+| Modelo | Papel / campos-chave |
+|---|---|
+| `User` | `name` (único, usado no login), `email`, `passwordHash`, `avatarKey` (S3), `permissions[]`, `telas[]` (chaves de `lib/telas.ts`), `menuFavoritos[]` (códigos das rotinas favoritadas no menu hambúrguer), `profileId` (perfil de acesso, opcional), `active`. |
+| `AccessProfile` | Perfil de acesso: `name` único, `description`, `rights`, `users`. |
+| `AccessProfileRight` | Direitos de um perfil numa rotina do menu ☰: `codigo` + `visualizar`, `incluir`, `alterar`, `excluir` (`@@unique[profileId, codigo]`). |
+| `Supplier` | Fornecedor: `name` único, `personType`, `document` (só dígitos), endereço completo, 3 telefones (empresa/financeiro/comercial), `active`. |
+| `Category` | Plano de contas gerencial: `name` único, `active`. |
+| `PaymentMethod` | Forma de pagamento; se o nome contém "pix", a conta exige `pixKey`. |
+| `Account` | Conta a pagar: `code` sequencial, descrição, fornecedor, categoria, forma de pagamento, `amount`, `dueDate`, `notes`, `parcelas` (JSON do plano enquanto não enviada para pagamento), `parcelamentoId` (agrupa parcelas desmembradas), `purchaseOrderId`, e trilha completa: `createdBy`, `reviewedBy/At`, `rejectionReason`, `sentToPaymentBy/At`, `paidBy/At`, `paymentReference`, `canceledBy/At`, `cancelReason`, `cashRegisterId`. |
+| `Attachment` | Anexo de conta (PDF/JPG/PNG) no S3 (`storageKey`) ou legado em `data`. |
+| `AccountEdit` | Histórico de alterações `{campo, de, para}` (edição de conta rejeitada/pendente). |
+| `Rejection` | Histórico de rejeições de contas. |
+| `AccountNote` | Observações adicionais (Pagamentos, estornos, alterações de parcela). |
+| `CashRegister` | Caixa: `name`, `balance`, `active`. |
+| `CashMovement` | Extrato: tipo, valor, descrição, `accountId` (único, liga ao pagamento), usuário. |
+| `PurchaseOrder` | Ordem de compra: `code`, descrição, categoria, notas, status, revisão, `canceledAt`. |
+| `Quote` | Cotação de fornecedor para uma ordem: valor, vencimento, `parcelas`, forma de pagamento, `pixKey`, status, aprovador. |
+| `QuoteAttachment` | Arquivos da proposta (S3). |
+| `PurchaseOrderRejection` | Histórico de rejeições da ordem (com cancelamento da rejeição). |
+| `PurchaseOrderNote` | Observações do histórico da ordem (ex.: estorno de cancelamento). |
+| `Product` | Produto acabado ou insumo: `name` único (MAIÚSCULAS), `kind`, `unit` (sigla de `Unit`), `active`. |
+| `ProductInput` | Insumos pré-configurados de um produto acabado (`@@unique[productId, inputId]`). |
+| `ProductionOrder` | Ordem de produção: `number` único (texto), produto, `date`, status, `notes`, `producedKg` (Decimal 14,3), `producedPieces`. |
+| `ProductionOrderItem` | Consumo de insumo na ordem (`quantity` Decimal 14,3). |
+| `Unit` | Unidade de medida: `name` (ex.: QUILOGRAMA) e `symbol` (ex.: KG), ambos únicos. |
+
+---
+
+## 5. Autenticação, permissões e acesso por tela
+
+- **`src/middleware.ts`**: sem JWT válido → redireciona para `/login` (exceto assets).
+- **`lib/auth.ts`**
+  - `createSession(userId)` / `destroySession()` — cookie `session`.
+  - `getUser()` (cacheado por request) — lê o usuário **do banco a cada requisição** (mudanças de permissão valem na hora); inativo = deslogado.
+  - `requireUser()`, `can(user, p)` (ADMIN vale como todas), `requirePermission(p)` (lança `UserError`), `exigirTela(user, key)` (redireciona para a primeira tela liberada).
+- **`lib/permissions.ts`**: `PERMISSIONS` e rótulos (`PERMISSION_LABEL`).
+- **`lib/telas.ts`** — acesso por tela gravado em `User.telas`:
+  - `TELAS`: PAINEL, PRODUCAO, CONTAS, ORDENS_COMPRA (LANCAR ou APROVAR), PAGAMENTOS (PAGAR), CAIXA (CAIXA ou PAGAR), USUARIOS (ADMIN), FORNECEDORES / CATEGORIAS / FORMAS_PAGAMENTO (LANCAR). Para ver: tela marcada **e** permissão exigida; ADMIN vê tudo.
+  - `ABAS_CONTAS` + `abaKey()` → chaves `ABA_TODAS`, `ABA_PENDENTE`, …, `ABA_VENCIDAS`.
+  - `ACOES_PRODUCAO`: `PRODUCAO_REABRIR`, `PRODUCAO_EXCLUIR_CONCLUIDA`.
+  - `podeVerTela`, `podeVerAba`, `podeReabrirProducao`, `podeExcluirProducaoConcluida`, `telasVisiveis`, `telaInicial`, `TODAS_TELAS`.
+
+### Perfis de acesso (rotinas do menu ☰) — `lib/menu.ts` / `lib/auth.ts`
+Dois sistemas convivem: (1) **permissões + telas** do usuário (menu do topo, regras financeiras — inalterado) e (2) **perfil de acesso** com direitos por rotina do menu hambúrguer.
+- `podeRotina(user, codigo, acao)`: ADMIN sempre; rotina com `tela` exige também `podeVerTela`; **sem perfil** → só rotinas ligadas a telas existentes (12, 13, 15, 16) com todos os direitos (comportamento anterior); **com perfil** → o direito marcado (Incluir/Alterar/Excluir só valem com Visualizar).
+- `getUser()` carrega `profile.rights` junto com o usuário (uma consulta).
+- `exigirRotina(user, codigo)` nas páginas (sem Visualizar → redirect com erro); `checarRotina(user, codigo, acao)` nas actions (UserError; **no-op para usuário sem perfil**, que segue só as regras antigas da action).
+- Aplicado em: 12 Fornecedores (lista, editar, novo, `gravarFornecedor` incl. cadastro rápido: incluir/alterar), 13 Produtos (página, `salvarProduto`, `adicionar/removerInsumoProduto` = alterar; esconde "+ Produto" e "Salvar"), páginas provisórias (11, 14, 17, 21, 22, 3–6). 15 Usuários e 16 Perfis continuam exigindo ADMIN.
+- Ainda não existem ações de exclusão em Fornecedores/Produtos (usam ativo/inativo = alterar); "Excluir" fica pronto para os módulos novos.
+- **Ao implementar um módulo novo**: `exigirRotina` na página e `checarRotina(user, codigo, "incluir"|"alterar"|"excluir")` em cada action.
+
+### Regras de segurança/negócio transversais
+- Quem **lançou** a conta não a aprova; quem **aprovou** não a paga; quem **criou** a ordem de compra não aprova a ordem nem a cotação — **exceto ADMIN**.
+- Operações críticas em `prisma.$transaction` com `updateMany` condicionado ao status (concorrência otimista: "alterada por outra pessoa").
+- Arquivos sobem ao S3 **antes** da transação (`comPdfsNoS3`); se a transação falhar, são removidos. Exclusões do S3 são o último passo da transação.
+- Tipo real do arquivo validado pela assinatura de bytes (PDF/JPG/PNG), máx. 5 MB, máx. 3 por campo (`lib/anexos.ts`).
+
+---
+
+## 6. Fluxo de compras e contas a pagar
+
+```
+Ordem de compra (PENDENTE) ──aprovar──▶ APROVADA (em cotação) ──aprovar cotação──▶ CONCLUIDA
+                         └─rejeitar─▶ REJEITADA (pode cancelar a rejeição)
+Cotação aprovada ──▶ Conta(s) já APROVADA(s) ──Enviar p/ pagamento──▶ "A pagar" ──Pagar──▶ PAGA
+Conta lançada direto ──▶ PENDENTE ──aprovar──▶ APROVADA ... (mesmo fluxo)
+```
+
+### Server actions — `src/app/actions.ts`
+
+**Sessão / minha conta**
+- `alternarFavoritoMenu(codigo)` — favorita/desfavorita rotina do menu hambúrguer (ver 8.1).
+- `login` — login por nome de usuário + senha; cria sessão.
+- `logout`.
+- `alterarSenha` / `alterarFoto` — menu do avatar (foto JPG/PNG/WEBP no S3). Retornam `Resultado {ok|erro}` para toast.
+
+**Contas**
+- `lancarContas` (LANCAR) — lança várias contas de uma vez (até 200 linhas, JSON `rows`), com anexos por linha (pedido, NF, boletos — um boleto por parcela). Fornecedor/categoria/forma de pagamento precisam existir e estar ativos (`buscarCadastros`). Parcelada (≥2 parcelas): vira **uma** conta com o plano em `parcelas`; a soma deve bater com o total.
+- `cancelar` — cancela conta.
+- `cancelarAprovacao` — cancela conta pendente na tela de aprovação, com motivo.
+- `excluirAprovada` — cancela conta aprovada mantendo histórico e apaga o boleto do S3. Quem lançou, quem aprovou ou ADMIN; depois de enviada para pagamento só ADMIN.
+- `estornarCancelamentoConta` (ESTORNAR) — desfaz cancelamento (conta de ordem só se a ordem estiver concluída).
+- `editarConta` — edita conta pendente/rejeitada (dados e anexos); quem lançou ou ADMIN; em rejeitadas grava `AccountEdit`.
+- `gerenciarAnexos` — janela "Anexar": gerencia anexos e, em contas aprovadas não enviadas, o plano de parcelas (incluir/remover parcelas, vencimentos; valor por parcela só ADMIN; sobra dividida igualmente) e o boleto de cada parcela.
+- `aprovar` (APROVAR) — PENDENTE → APROVADA (não aprova as próprias).
+- `rejeitar` (APROVAR) — PENDENTE/APROVADA → REJEITADA com motivo; grava `Rejection`.
+- `enviarParaPagamento` (LANCAR/APROVAR/ADMIN) — marca `sentToPayment*`; **conta parcelada é desmembrada aqui**: a própria conta vira a 1ª parcela, as demais são criadas como `"Descrição (k/n)"` com mesmo `parcelamentoId`; boleto da parcela é movido, pedido/NF são copiados no S3.
+- `alterarParcelaAPagar` (ADMIN) — altera valor/vencimento de conta já enviada; registra em `AccountNote`.
+- `adicionarObservacao` — nova observação numa conta aprovada (Pagamentos).
+
+**Pagamentos e caixa**
+- `pagar` (PAGAR) — exige APROVADA + enviada; quem aprovou não paga; debita o caixa, cria `CashMovement` SAIDA; comprovante opcional (só pagando uma conta por vez).
+- `estornarPagamento` (ESTORNAR) — PAGA → APROVADA (a pagar); saída permanece no extrato sem vínculo, cria ENTRADA "Estorno do pagamento", devolve saldo; grava nota com motivo.
+- `criarCaixa` (CAIXA) — nome + saldo inicial (gera ENTRADA "Saldo inicial").
+- `movimentarCaixa` (CAIXA) — entrada/saída avulsa; saída não deixa saldo negativo.
+
+**Usuários (ADMIN)**
+- `criarUsuario` / `atualizarUsuario` — nome e e-mail únicos, senha ≥ 6, permissões, telas e perfil de acesso (`profileId`, via `perfilDoForm`); admin não remove o próprio acesso de ADMIN.
+
+**Perfis de acesso (ADMIN)**
+- `salvarPerfil` — cria/altera perfil (nome único, descrição) e regrava a árvore de direitos (campo JSON `direitos`); só códigos de rotinas do `MENU`; I/A/E forçam Visualizar; rotinas sem direito não são gravadas.
+- `excluirPerfil` — exclui; usuários ligados ficam sem perfil (`onDelete: SetNull`).
+
+**Cadastros**
+- `salvarFornecedor` / `cadastrarFornecedorRapido` (via `gravarFornecedor`) — valida CNPJ/CPF, CEP, UF, telefones (DDD+número); documento e nome únicos. O cadastro rápido (modal/aba do "+" no lançamento) força ativo.
+- `salvarCategoria` / `cadastrarCategoriaRapido`.
+- `salvarFormaPagamento`.
+
+**Ordens de compra e cotações**
+- `criarOrdemCompra` (LANCAR) — descrição, categoria, observações → PENDENTE.
+- `aprovarOrdemCompra` / `rejeitarOrdemCompra` (APROVAR; criador não aprova) — rejeição grava `PurchaseOrderRejection`.
+- `cancelarRejeicaoOrdem` — volta a PENDENTE.
+- `adicionarCotacao` / `editarCotacao` / `excluirCotacao` — em ordem aprovada; fornecedor, valor, vencimento/parcelas, forma de pagamento, proposta anexada. Editar/excluir: quem incluiu ou ADMIN, só cotação pendente.
+- `aprovarCotacao` — ordem → CONCLUIDA, demais cotações → DESCARTADA, cotação vira conta(s) já APROVADA(s) aguardando "Enviar para pagamento"; proposta copiada como "Pedido".
+- `cancelarAprovacaoCotacao` — ordem volta a "Em cotação", contas geradas canceladas (bloqueado se alguma já foi paga).
+- `editarOrdemCompra` — quem criou ou ADMIN; contas não pagas acompanham descrição/categoria.
+- `excluirOrdemCompra` — cancela a ordem (regras variam por status).
+- `estornarCancelamentoOrdem` (ESTORNAR) — desfaz cancelamento da ordem.
+- `excluirOrdemCanceladaDefinitivo` — apaga de vez ordem cancelada (cotações, anexos S3); contas geradas perdem o vínculo.
+
+Helpers internos relevantes: `buscarCadastros`, `chavePix`, `lerPdfs`, `tipoDoArquivo`, `excluirDoS3`, `telaAprovacao`/`TELAS_APROVACAO` (para voltar à mesma tela após a ação), `ordemParaAprovar`, `lerCotacao`.
+
+---
+
+## 7. Módulo Produção (laticínio)
+
+Telas: `/producao` (ordens) e `/producao/produtos` (produtos e insumos). Acesso: tela `PRODUCAO` marcada no perfil (não depende de permissão de ação).
+
+### Server actions — `src/app/producao-actions.ts`
+- `salvarProduto` — cria/edita produto (`ACABADO` ou `INSUMO`), nome em MAIÚSCULAS, unidade obrigatória e cadastrada; para acabados grava a lista de insumos pré-configurados.
+- `adicionarInsumoProduto` / `removerInsumoProduto` — ajusta a configuração de insumos direto pela ordem de produção ("+ Insumos" / lixeira); ordens já gravadas não mudam.
+- `criarUnidade(nome, sigla)` — cadastra unidade sem sair da página (sigla ≤ 10, únicos).
+- `criarOrdemProducao` — número (único), produto acabado, data, observações e quantidades por insumo (`qtd_<inputId>`, aceita `1.234,5`, até 3 casas; 0/vazio = não consumido).
+- `atualizarOrdemProducao` — só ordens INICIADAS; substitui os itens.
+- `atualizarQtdInsumoOrdem(itemId, valor)` — edição inline da quantidade de um insumo.
+- `concluirOrdemProducao` — exige **kg de queijo produzido** (> 0) e **nº de peças** (inteiro > 0) → CONCLUIDA.
+- `alterarStatusProducao` — só reabre (CONCLUIDA → INICIADA), exige `PRODUCAO_REABRIR` (ou ADMIN); mantém kg/peças.
+- `excluirOrdemProducao` — iniciada: qualquer usuário da tela; concluída: exige `PRODUCAO_EXCLUIR_CONCLUIDA` (ou ADMIN).
+
+Tela `/producao`: abas Iniciadas/Concluídas (com contagem), filtro por data (`de`/`ate`), sugere o próximo número de ordem, formulário de nova ordem (`?nova=`) e edição (`?editar=`).
+
+---
+
+## 8. Telas (`src/app/(app)`)
+
+| Rota | Tela |
+|---|---|
+| `/` | **Painel**: cards Aprovar (contas + ordens + orçamentos), Aprovadas, Rejeitadas, Vencidas, Pagas no mês (só ADMIN), Produção por status. Sem acesso → primeira tela liberada. |
+| `/contas` | Contas por aba (Todas, Aprovar, Aprovada, Rejeitada, Paga, Cancelada, Vencidas), filtros, ações em lote, histórico. Filtros `envio=enviar|enviadas` nas aprovadas. |
+| `/ordens`, `/ordens/nova`, `/ordens/[id]` | Ordens de compra (aba Aprovar dividida em Ordens, Orçamentos e Contas), criação, detalhe com cotações e contas geradas. Botão "Lançar contas" (modal) fica aqui. |
+| `/pagamentos` | Abas "A pagar" (botão Pagar, alterar parcela) e "Pagas" (estorno, anexos); filtro por vencimento ou data de pagamento. |
+| `/caixa` | Caixas, saldo e extrato; entradas/saídas avulsas. |
+| `/fornecedores`, `/novo`, `/[id]` | Lista (ativos/inativos/todos, busca na tela) e cadastro. |
+| `/categorias`, `/nova` | Plano de contas. |
+| `/formas-pagamento` | Formas de pagamento. |
+| `/usuarios` | Usuários, permissões, telas, abas e ações de produção. |
+| `/producao`, `/producao/produtos` | Ver seção 7. |
+| `/aprovacoes`, `/contas/nova` | Legadas — mantidas só para links antigos (redirecionam). |
+| `/perfis` | Perfis de acesso: novo perfil (`?novo=1`), cada perfil recolhível com nome, descrição, árvore de direitos (`ArvoreDireitos`), usuários ligados e excluir. |
+| `/clientes`, `/rotas`, `/veiculos`, `/vendas/faturamento`, `/vendas/comissoes`, `/logistica`, `/frota`, `/fiscal`, `/relatorios` | Módulos do menu hambúrguer ainda em desenvolvimento (ver 8.1). |
+| `/login` | Login. |
+
+---
+
+## 8.1 Menu hambúrguer e código de rotina
+
+No header, à esquerda: botão **☰** (painel lateral com os módulos) + campo **Cód.** (digitar o código e teclar Enter abre a rotina).
+Definição única em `src/lib/menu.ts` (`MENU`), componente `src/components/MenuHamburguer.tsx`.
+
+> ⚠️ **EM DESENVOLVIMENTO — liberado só para o usuário `Kleves`.** Controlado por `MENU_LIBERADO_PARA` em `src/lib/menu.ts` (`menuLiberado(user)`, usado no `layout.tsx` e em `alternarFavoritoMenu`). Para liberar para validação/produção: deixar a lista vazia (`[]`). Os demais usuários não veem o ☰ nem o campo de código (o header volta ao layout de 2 colunas); as páginas provisórias já ficam bloqueadas para quem não tem perfil (`exigirRotina`).
+
+| Código | Rotina | Rota | Situação |
+|---|---|---|---|
+| 1 | Cadastros | — (só agrupa) | — |
+| 11 | Cadastrar Clientes | `/clientes` | em desenvolvimento |
+| 12 | Cadastrar Fornecedores | `/fornecedores` | existente (tela FORNECEDORES) |
+| 13 | Cadastrar Produtos | `/producao/produtos` | existente (tela PRODUCAO) |
+| 14 | Cadastrar Rotas | `/rotas` | em desenvolvimento |
+| 15 | Cadastrar Usuários | `/usuarios` | existente (tela USUARIOS — só ADMIN) |
+| 16 | Cadastrar Perfil (perfil de **acesso dos usuários**) | `/perfis` | existente (tela USUARIOS — só ADMIN): árvore menu/submenu × Visualizar/Incluir/Alterar/Excluir |
+| 17 | Cadastrar Veículos | `/veiculos` | em desenvolvimento |
+| 2 | Vendas | — (só agrupa) | — |
+| 21 | Faturamento | `/vendas/faturamento` | em desenvolvimento |
+| 22 | Comissões | `/vendas/comissoes` | em desenvolvimento |
+| 3 | Logística | `/logistica` | em desenvolvimento |
+| 4 | Frota | `/frota` | em desenvolvimento |
+| 5 | Fiscal | `/fiscal` | em desenvolvimento |
+| 6 | Relatórios | `/relatorios` | em desenvolvimento |
+
+Regras:
+- `menuDoUsuario(user)` filtra o menu pelo acesso: item com `tela` só aparece se `podeVerTela`; menu sem submenus visíveis some. O campo de código usa a **mesma lista filtrada**: código inexistente ou sem permissão → toast "Rotina X não encontrada ou sem permissão de acesso." Código de um menu com submenus (ex.: `1`) abre o painel com esse menu expandido.
+- **Favoritos**: cada rotina que abre página (submenus e menus sem filhos, ex.: 3-Logística) tem uma estrela ☆/★. O grupo **Favoritos** fica sempre no topo do painel (expandido ao abrir), na ordem em que foram marcados. Gravado por usuário em `User.menuFavoritos` pela action `alternarFavoritoMenu(codigo)` (`actions.ts`), que só aceita rotinas que o usuário pode acessar; a tela atualiza na hora (otimista) e desfaz se o servidor recusar. Favorito de rotina que perdeu o acesso deixa de aparecer (continua gravado).
+- As páginas continuam validando o acesso no servidor (`exigirTela`).
+- Páginas "em desenvolvimento" usam `components/EmDesenvolvimento.tsx` e por ora só exigem login. **Ao implementar um módulo**: criar a chave em `TELAS` (`lib/telas.ts`), pôr `tela` no item de `MENU` e `exigirTela` na página.
+- Novo item de menu: acrescentar em `MENU` com código único (submenu = código do pai + sequência).
+
+## 9. Bibliotecas (`src/lib`)
+
+| Arquivo | Conteúdo |
+|---|---|
+| `action.ts` | `run(errPath, okPath, fn)` — executa a action; `UserError` → redirect com `?erro=`, sucesso → `?ok=`; `revalidatePath("/", "layout")`. **Padrão de todas as actions de formulário.** |
+| `errors.ts` | `UserError` — erro de regra exibido ao usuário. |
+| `db.ts` | `prisma` singleton. |
+| `auth.ts`, `permissions.ts`, `telas.ts` | Ver seção 5. |
+| `format.ts` | `STATUS` (rótulos/cores de contas), `APROVADA_SEM_ENVIO`, `brl`, `dateBR`, `dateTimeBR`, `todayISO`, `parseMoney`, `maskMoney`, `ehPix`, `formaPagamentoTexto`, `lerParcelas`, `boletosDoPlano`, `dividirCentavos`, `descricaoSemParcela`. |
+| `parcelamento.ts` | `codigosParcelamento`, `comNotasDaPrimeiraParcela`, `parcelasAtivas`, `numeroParcela`, `parcelasComBoletos`. |
+| `anexos.ts` | Limites (`MAX_ANEXOS=3`, `MAX_PDF_MB=5`), tipos aceitos, `podeAnexar`, `motivoNaoAnexa`, `TIPOS_ANEXO`. |
+| `storage.ts` | S3: `enviarPdf`, `copiarPdf`, `lerArquivo`, `enviarAvatar`, `excluirPdfs`, `removerPdfs`, `apagarTodosPdfsDefinitivo`, `comPdfsNoS3`. |
+| `documentos.ts` | Máscaras e validação: CNPJ, CPF, CEP, telefone, `UFS`, `soDigitos`. |
+| `consultas.ts` | `consultarCnpj`, `consultarCep` (com provedores de reserva). |
+| `menu.ts` | `MENU` (módulos numerados do hambúrguer), `ROTINAS`, `rotinaPorCodigo`, `ACOES_ROTINA`, `podeRotina`, `menuDoUsuario` (filtra por Visualizar). |
+| `ordens.tsx` | `STATUS_ORDEM`, `STATUS_COTACAO`, `Selo`, `historicoOrdem`. |
+
+---
+
+## 10. Componentes principais (`src/components`)
+
+- **Contas**: `TabelaContas`, `AcoesContas`, `AcoesAprovacao`, `EditarConta`, `ExcluirAprovada`, `LancamentoForm`, `LancarContasModal`, `ParcelasEditor`, `SeloParcelamento`, `StatusBadge`.
+- **Anexos**: `Anexos`, `AnexosEditor`, `GerenciarAnexos`, `PdfPicker`.
+- **Pagamentos**: `PagarConta`, `EstornarPagamento`, `AdicionarObservacao`, `Observacoes`, `ObsRecolhivel`.
+- **Ordens de compra**: `AcoesOrdem`, `EditarExcluirOrdem`, `EstornarCancelamentoOrdem`, `ExcluirOrdemCancelada`, `NovaCotacao`, `IncluirCotacao`, `EditarCotacao`, `OrdensEmCotacao`, `SecoesAprovacaoOrdens`.
+- **Produção**: `NovaOrdemProducao`, `LinhaOrdemProducao`, `ConcluirOrdemProducao`, `ExcluirOrdemProducao`, `InsumosProduto`, `NovoProdutoModal`, `CampoUnidade`.
+- **Cadastros**: `FornecedorForm`, `CadastroRapido`, `CampoCategoria`.
+- **UI genérica**: `ConfirmarDialog`, `MotivoDialog`, `Toast`, `SubmitButton`, `CampoBusca`, `CampoBuscaForm`, `AreaBusca`, `ListaFiltrada`, `FiltroAutomatico`, `CheckAll`, `TextoResumido`, `CampoSenha`, `Icones`.
+- **Perfis**: `ArvoreDireitos` (árvore MENU × V/I/A/E; linha de menu e cabeçalho marcam em lote, estado parcial; I/A/E marcam V, desmarcar V limpa a linha; envia JSON em `direitos`), `ExcluirPerfil`.
+- **Layout**: `MenuHamburguer` (☰ + campo de código de rotina), `EmDesenvolvimento` (página provisória de módulo), `NavLinks` (menu do topo conforme telas liberadas), `MenuUsuario` (avatar, senha, foto, sair), `FormLogin`.
+
+---
+
+## 11. Convenções de código
+
+- Idioma do domínio, UI, mensagens e nomes de funções: **português (pt-BR)**. Campos do banco em inglês.
+- Mutações sempre em **Server Actions**; formulários usam `run()` e devolvem para a mesma tela preservando filtros. Actions chamadas por componentes client sem redirect retornam `{ ok, erro }`.
+- Erros de regra: `throw new UserError("mensagem")`.
+- Valores monetários `Decimal(14,2)`; quantidades de produção `Decimal(14,3)`; parse de entrada pt-BR (`parseMoney`, `parseQtd`).
+- Nomes de produtos/insumos/unidades em MAIÚSCULAS.
+- Nova migration: pasta `prisma/migrations/AAAAMMDDHHMMSS_nome/`.
+- Nova tela de menu: adicionar em `TELAS` (`lib/telas.ts`) e usar `exigirTela` na página.
+
+---
+
+## 12. Pendências / próximos passos sugeridos
+- Aviso por e-mail aos aprovadores; exportação para Excel.
+- Produção: rendimento (litros de leite por kg de queijo), custo por lote a partir dos insumos, estoque de insumos e de produto acabado, lote/validade.
+
+---
+
+## 13. Como manter este arquivo
+A cada alteração no projeto, atualizar: a seção afetada (modelo, actions, telas, regras) **e** adicionar uma linha no histórico abaixo (data, commit/assunto, resumo).
+
+## 14. Histórico de alterações
+| Data | Alteração |
+|---|---|
+| 2026-12-12 | Menu ☰ e campo de código restritos ao usuário Kleves enquanto em desenvolvimento (`MENU_LIBERADO_PARA`). |
+| 2026-12-12 | Perfis de acesso (16-Cadastrar Perfil): árvore de menus/submenus com Visualizar/Incluir/Alterar/Excluir, perfil no cadastro de usuário, checagem em páginas/actions das rotinas. Migration `20261212130000_access_profiles`. |
+| 2026-12-12 | "Perfil Veículos" substituído por 16-Cadastrar Perfil (`/perfis`) e 17-Cadastrar Veículos (`/veiculos`), ambos provisórios. |
+| 2026-12-12 | Menu Cadastros: 15-Cadastrar Usuários (`/usuarios`) e 16-Perfil Veículos (provisória). |
+| 2026-12-12 | Favoritos no menu hambúrguer (estrela em cada rotina, grupo Favoritos no topo). Migration `20261212120000_user_menu_favoritos` (`User.menuFavoritos`). |
+| 2026-12-12 | Menu hambúrguer no header com módulos numerados (Cadastros, Vendas, Logística, Frota, Fiscal, Relatórios) e campo de código de rotina com controle de acesso; páginas provisórias dos módulos novos (seção 8.1). |
+| 2026-12-12 | Criação deste MEMORY.md documentando o estado atual (até `ac7b66d` — kg de queijo e peças na conclusão da ordem de produção). |
+| 2026-12-11 | Migration `producao_resultado`: `producedKg` e `producedPieces` na ordem de produção. |
+| 2026-12-10 | Módulo Produção (`producao`, `unidades`). |
+| 2026-11-27 | "Enviar para pagamento" (`sentToPayment*`). |
+| 2026-11-23 | Notas de ordem de compra; permissão `ESTORNAR`. |
+| 2026-11-12 | Ordens de compra, cotações, rejeições de ordem; anexo comprovante. |
+| 2026-11-09/11 | Formas de pagamento, parcelas/parcelamento, acesso por tela (`telas`). |
+| 2026-11-03/08 | Init, histórico de rejeições, cancelamento, anexos (S3), edição de conta, fornecedores detalhados, categorias ativas, observações, avatar. |

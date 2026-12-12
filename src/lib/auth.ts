@@ -6,6 +6,7 @@ import { prisma } from "./db";
 import { UserError } from "./errors";
 import type { PermissionName } from "./permissions";
 import { podeVerTela, telaInicial, TELAS, type TelaKey } from "./telas";
+import { podeRotina, rotinaPorCodigo, ACOES_ROTINA, type AcaoRotina, type DireitoRotina } from "./menu";
 
 const COOKIE = "session";
 const secret = () => new TextEncoder().encode(process.env.AUTH_SECRET);
@@ -35,7 +36,11 @@ export const getUser = cache(async () => {
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, secret());
-    const user = await prisma.user.findUnique({ where: { id: String(payload.sub) } });
+    // Junto vêm os direitos do perfil de acesso (rotinas do menu hambúrguer).
+    const user = await prisma.user.findUnique({
+      where: { id: String(payload.sub) },
+      include: { profile: { select: { name: true, rights: { select: { codigo: true, visualizar: true, incluir: true, alterar: true, excluir: true } } } } },
+    });
     return user?.active ? user : null;
   } catch {
     return null;
@@ -66,4 +71,23 @@ export function exigirTela(user: { permissions: string[]; telas: string[] }, key
   if (podeVerTela(user, key)) return;
   const tela = TELAS.find((t) => t.key === key)!;
   redirect((telaInicial(user) ?? "/") + "?erro=" + encodeURIComponent(`Você não tem acesso à tela ${tela.label}.`));
+}
+
+type UsuarioRotina = { permissions: string[]; telas: string[]; profile?: { name: string; rights: DireitoRotina[] } | null };
+const textoRotina = (codigo: string, acao: AcaoRotina) =>
+  `Você não tem permissão para ${ACOES_ROTINA.find((a) => a.key === acao)!.label.toLowerCase()} em ${codigo}-${rotinaPorCodigo(codigo)?.label ?? "rotina"}.`;
+
+/** Página de rotina do menu hambúrguer: sem o direito Visualizar, manda para a primeira tela liberada com a mensagem. */
+export function exigirRotina(user: UsuarioRotina, codigo: string) {
+  if (podeRotina(user, codigo)) return;
+  redirect((telaInicial(user) ?? "/") + "?erro=" + encodeURIComponent(textoRotina(codigo, "visualizar")));
+}
+
+/**
+ * Server action de rotina: sem o direito (Incluir/Alterar/Excluir), erro de regra.
+ * Usuário sem perfil segue só as regras que a action já tinha (permissões), como antes dos perfis.
+ */
+export function checarRotina(user: UsuarioRotina, codigo: string, acao: AcaoRotina) {
+  if (!user.profile) return;
+  if (!podeRotina(user, codigo, acao)) throw new UserError(textoRotina(codigo, acao));
 }

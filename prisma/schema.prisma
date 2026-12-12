@@ -56,17 +56,22 @@ enum AttachmentKind {
 }
 
 model User {
-  id           String       @id @default(cuid())
-  name         String
-  email        String       @unique
-  passwordHash String
+  id            String         @id @default(cuid())
+  name          String
+  email         String         @unique
+  passwordHash  String
   /// Chave da foto (avatar) no S3; null = mostra as iniciais.
-  avatarKey    String?
-  permissions  Permission[]
+  avatarKey     String?
+  permissions   Permission[]
   /// Telas do menu e abas da tela Contas liberadas (chaves de src/lib/telas.ts). ADMIN vê tudo.
-  telas        String[]     @default([])
-  active       Boolean      @default(true)
-  createdAt    DateTime     @default(now())
+  telas         String[]       @default([])
+  /// Códigos das rotinas favoritadas no menu hambúrguer (src/lib/menu.ts), na ordem em que foram favoritadas.
+  menuFavoritos String[]       @default([])
+  /// Perfil de acesso (direitos por rotina do menu hambúrguer). Sem perfil: só as rotinas ligadas a telas já existentes.
+  profileId     String?
+  profile       AccessProfile? @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  active        Boolean        @default(true)
+  createdAt     DateTime       @default(now())
 
   created                 Account[]                @relation("CreatedBy")
   reviewed                Account[]                @relation("ReviewedBy")
@@ -85,6 +90,33 @@ model User {
   orderRejectionsCanceled PurchaseOrderRejection[] @relation("OrderRejectionCanceledBy")
   orderNotes              PurchaseOrderNote[]
   productionOrders        ProductionOrder[]
+}
+
+/// Perfil de acesso: árvore de rotinas do menu hambúrguer (src/lib/menu.ts) com os direitos Visualizar/Incluir/Alterar/Excluir.
+/// Atribuído a vários usuários (User.profileId).
+model AccessProfile {
+  id          String               @id @default(cuid())
+  name        String               @unique
+  description String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @default(now()) @updatedAt
+  users       User[]
+  rights      AccessProfileRight[]
+}
+
+/// Direitos de um perfil numa rotina (código do menu, ex.: "12" = Cadastrar Fornecedores).
+model AccessProfileRight {
+  id         String  @id @default(cuid())
+  profileId  String
+  codigo     String
+  visualizar Boolean @default(false)
+  incluir    Boolean @default(false)
+  alterar    Boolean @default(false)
+  excluir    Boolean @default(false)
+
+  profile AccessProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+
+  @@unique([profileId, codigo])
 }
 
 enum PersonType {

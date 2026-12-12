@@ -7,11 +7,12 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { Prisma, type AccountStatus, type AttachmentKind } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { createSession, destroySession, requirePermission, requireUser, can } from "@/lib/auth";
+import { checarRotina, createSession, destroySession, requirePermission, requireUser, can } from "@/lib/auth";
 import { run } from "@/lib/action";
 import { UserError } from "@/lib/errors";
 import { PERMISSIONS, type PermissionName } from "@/lib/permissions";
 import { TODAS_TELAS } from "@/lib/telas";
+import { ACOES_ROTINA, itensDoMenu, menuDoUsuario, menuLiberado, rotinaPorCodigo } from "@/lib/menu";
 import { boletosDoPlano, brl, dateBR, dateTimeBR, descricaoSemParcela, dividirCentavos, ehPix, lerParcelas, parseMoney, type AlteracaoConta, type ParcelaConta } from "@/lib/format";
 import { MAX_ANEXOS, MAX_PDF_BYTES, MAX_PDF_MB, podeAnexar, TIPOS_ANEXO, type TipoAnexo } from "@/lib/anexos";
 import { comPdfsNoS3, copiarPdf, enviarAvatar, excluirPdfs, removerPdfs, type TipoAvatar } from "@/lib/storage";
@@ -60,6 +61,22 @@ async function resultado(fn: () => Promise<string>): Promise<Resultado> {
     if (e instanceof UserError) return { erro: e.message };
     throw e;
   }
+}
+
+/**
+ * Favorita/desfavorita uma rotina do menu hambúrguer. Só rotinas que abrem uma página e que o usuário pode acessar.
+ * Devolve a lista atualizada (o menu atualiza na hora, sem recarregar).
+ */
+export async function alternarFavoritoMenu(codigo: string): Promise<{ ok: true; favoritos: string[] } | { ok: false; erro: string }> {
+  const user = await requireUser();
+  const c = String(codigo ?? "");
+  const rotina = menuLiberado(user) ? itensDoMenu(menuDoUsuario(user)).find((i) => i.codigo === c && i.href) : undefined;
+  if (!rotina) return { ok: false, erro: `Rotina ${c} não encontrada ou sem permissão de acesso.` };
+  const atuais = user.menuFavoritos ?? [];
+  const favoritos = atuais.includes(c) ? atuais.filter((f) => f !== c) : [...atuais, c];
+  await prisma.user.update({ where: { id: user.id }, data: { menuFavoritos: favoritos } });
+  revalidatePath("/", "layout");
+  return { ok: true, favoritos };
 }
 
 export async function alterarSenha(formData: FormData): Promise<Resultado> {
@@ -1355,6 +1372,65 @@ export async function movimentarCaixa(formData: FormData) {
 
 /* ---------- usuários ---------- */
 
+/** Perfil de acesso escolhido no formulário de usuário (vazio = sem perfil). */
+async function perfilDoForm(formData: FormData) {
+  const id = String(formData.get("profileId") ?? "");
+  if (!id) return null;
+  if (!(await prisma.accessProfile.findUnique({ where: { id }, select: { id: true } }))) throw new UserError("Perfil de acesso não encontrado.");
+  return id;
+}
+
+/* ---------- perfis de acesso (Cadastros → 16-Cadastrar Perfil) ---------- */
+
+/**
+ * Cria/altera um perfil: nome, descrição e a árvore de direitos (JSON { codigo: { visualizar, incluir, alterar, excluir } }).
+ * Só administrador. Incluir/Alterar/Excluir marcados sem Visualizar ganham Visualizar; rotinas sem nenhum direito não são gravadas.
+ */
+export async function salvarPerfil(formData: FormData) {
+  const id = String(formData.get("id") ?? "");
+  // Erro ao criar: volta com o formulário de novo perfil aberto.
+  await run(id ? "/perfis" : "/perfis?novo=1", "/perfis", async () => {
+    await requirePermission("ADMIN");
+    const name = String(formData.get("name") ?? "").trim().replace(/s+/g, " ");
+    const description = String(formData.get("description") ?? "").trim().slice(0, 300) || null;
+    if (name.length < 2) throw new UserError("Informe o nome do perfil.");
+    let bruto: Record<string, Record<string, unknown>>;
+    try {
+      bruto = JSON.parse(String(formData.get("direitos") ?? "{}"));
+    } catch {
+      throw new UserError("Direitos inválidos.");
+    }
+    const rights = Object.entries(bruto ?? {}).flatMap(([codigo, d]) => {
+      if (!rotinaPorCodigo(codigo) || !d || typeof d !== "object") return [];
+      const v = Object.fromEntries(ACOES_ROTINA.map((a) => [a.key, d[a.key] === true])) as Record<(typeof ACOES_ROTINA)[number]["key"], boolean>;
+      if (v.incluir || v.alterar || v.excluir) v.visualizar = true;
+      return v.visualizar ? [{ codigo, ...v }] : [];
+    });
+    const repetido = await prisma.accessProfile.findFirst({ where: { name: { equals: name, mode: "insensitive" }, id: { not: id || undefined } }, select: { id: true } });
+    if (repetido) throw new UserError(`Já existe um perfil chamado "${name}".`);
+    await prisma.$transaction(async (tx) => {
+      const perfil = id
+        ? await tx.accessProfile.update({ where: { id }, data: { name, description } })
+        : await tx.accessProfile.create({ data: { name, description } });
+      await tx.accessProfileRight.deleteMany({ where: { profileId: perfil.id } });
+      if (rights.length) await tx.accessProfileRight.createMany({ data: rights.map((r) => ({ ...r, profileId: perfil.id })) });
+    });
+    return id ? `Perfil "${name}" atualizado.` : `Perfil "${name}" criado.`;
+  });
+}
+
+/** Exclui um perfil. Os usuários ligados a ele ficam sem perfil (só as rotinas ligadas a telas existentes). Só administrador. */
+export async function excluirPerfil(formData: FormData) {
+  await run("/perfis", "/perfis", async () => {
+    await requirePermission("ADMIN");
+    const perfil = await prisma.accessProfile.findUnique({ where: { id: String(formData.get("id") ?? "") }, include: { _count: { select: { users: true } } } });
+    if (!perfil) throw new UserError("Perfil não encontrado.");
+    await prisma.accessProfile.delete({ where: { id: perfil.id } });
+    const n = perfil._count.users;
+    return `Perfil "${perfil.name}" excluído${n ? `; ${n} usuário(s) ficaram sem perfil` : ""}.`;
+  });
+}
+
 export async function criarUsuario(formData: FormData) {
   await run("/usuarios", "/usuarios", async () => {
     await requirePermission("ADMIN");
@@ -1368,7 +1444,7 @@ export async function criarUsuario(formData: FormData) {
     if (await prisma.user.findFirst({ where: { name: { equals: name, mode: "insensitive" } } }))
       throw new UserError("Já existe um usuário com esse nome.");
     await prisma.user.create({
-      data: { name, email, passwordHash: await bcrypt.hash(password, 10), permissions: perms(formData), telas: telas(formData) },
+      data: { name, email, passwordHash: await bcrypt.hash(password, 10), permissions: perms(formData), telas: telas(formData), profileId: await perfilDoForm(formData) },
     });
     return `Usuário ${name} criado.`;
   });
@@ -1396,7 +1472,7 @@ export async function atualizarUsuario(formData: FormData) {
       throw new UserError("Já existe um usuário com esse nome.");
     const u = await prisma.user.update({
       where: { id },
-      data: { name, email, permissions, telas: telas(formData), active, ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}) },
+      data: { name, email, permissions, telas: telas(formData), profileId: await perfilDoForm(formData), active, ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}) },
       select: { name: true },
     });
     return `Usuário ${u.name} atualizado com sucesso${password ? " (senha alterada)" : ""}.`;
@@ -1407,8 +1483,10 @@ export async function atualizarUsuario(formData: FormData) {
 
 /** Valida e grava um fornecedor (campo "id" vazio = novo). CNPJ/CPF, CEP e telefones são gravados só com dígitos. */
 async function gravarFornecedor(formData: FormData, forcarAtivo = false) {
-  await requirePermission("LANCAR");
+  const user = await requirePermission("LANCAR");
   const id = String(formData.get("id") ?? "");
+  // Perfil de acesso: rotina 12-Cadastrar Fornecedores.
+  checarRotina(user, "12", id ? "alterar" : "incluir");
   const campo = (k: string) => String(formData.get(k) ?? "").trim();
   const name = campo("name").replace(/\s+/g, " ");
   const personType: TipoPessoa = campo("personType") === "CPF" ? "CPF" : "CNPJ";

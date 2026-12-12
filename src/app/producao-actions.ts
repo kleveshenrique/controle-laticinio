@@ -4,7 +4,7 @@ import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { requireUser } from "@/lib/auth";
+import { checarRotina, requireUser } from "@/lib/auth";
 import { podeExcluirProducaoConcluida, podeReabrirProducao, podeVerTela } from "@/lib/telas";
 import { run } from "@/lib/action";
 import { UserError } from "@/lib/errors";
@@ -53,8 +53,10 @@ function parseQtd(v: string): number | null {
 export async function salvarProduto(fd: FormData) {
   const volta = voltar("/producao/produtos");
   await run(volta, volta, async () => {
-    await usuarioProducao();
+    const user = await usuarioProducao();
     const id = String(fd.get("id") ?? "") || null;
+    // Perfil de acesso: rotina 13-Cadastrar Produtos.
+    checarRotina(user, "13", id ? "alterar" : "incluir");
     // Nomes de produtos acabados e insumos sempre em maiúsculas, para padronizar.
     const name = String(fd.get("name") ?? "").trim().replace(/\s+/g, " ").toLocaleUpperCase("pt-BR");
     const unit = String(fd.get("unit") ?? "").trim().toLocaleUpperCase("pt-BR");
@@ -88,7 +90,7 @@ export async function salvarProduto(fd: FormData) {
 /** Adiciona um insumo à configuração de um produto acabado (botão "+ Insumos" da ordem de produção). */
 export async function adicionarInsumoProduto(productId: string, inputId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
   try {
-    await usuarioProducao();
+    checarRotina(await usuarioProducao(), "13", "alterar");
     const [produto, insumo] = await Promise.all([
       prisma.product.findFirst({ where: { id: productId, kind: "ACABADO" } }),
       prisma.product.findFirst({ where: { id: inputId, kind: "INSUMO", active: true } }),
@@ -111,7 +113,7 @@ export async function adicionarInsumoProduto(productId: string, inputId: string)
 /** Remove um insumo da configuração de um produto acabado (lixeira na ordem de produção). Ordens já gravadas não mudam. */
 export async function removerInsumoProduto(productId: string, inputId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
   try {
-    await usuarioProducao();
+    checarRotina(await usuarioProducao(), "13", "alterar");
     await prisma.productInput.deleteMany({ where: { productId, inputId } });
     revalidatePath("/producao", "layout");
     return { ok: true };

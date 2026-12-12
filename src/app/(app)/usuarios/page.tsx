@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { can, requireUser } from "@/lib/auth";
@@ -5,6 +6,23 @@ import { PERMISSIONS, PERMISSION_LABEL } from "@/lib/permissions";
 import { ABAS_CONTAS, abaKey, ACOES_PRODUCAO, TELAS, TODAS_TELAS } from "@/lib/telas";
 import { SubmitButton } from "@/components/SubmitButton";
 import { atualizarUsuario, criarUsuario } from "@/app/actions";
+
+/** Perfil de acesso (rotinas do menu ☰ com Visualizar/Incluir/Alterar/Excluir). Vazio = sem perfil. */
+function CampoPerfil({ perfis, selected }: { perfis: { id: string; name: string }[]; selected?: string | null }) {
+  return (
+    <div className="max-w-xs">
+      <label className="label">
+        Perfil de acesso (menu ☰) — <Link href="/perfis" className="underline">gerenciar perfis</Link>
+      </label>
+      <select name="profileId" className="input" defaultValue={selected ?? ""}>
+        <option value="">Sem perfil (só rotinas das telas liberadas abaixo)</option>
+        {perfis.map((p) => (
+          <option key={p.id} value={p.id}>{p.name}</option>
+        ))}
+      </select>
+    </div>
+  );
+}
 
 function PermissionChecks({ selected = [] as string[] }) {
   return (
@@ -49,7 +67,10 @@ function TelaChecks({ selected = TODAS_TELAS }: { selected?: string[] }) {
 export default async function Usuarios({ searchParams }: { searchParams: { erro?: string; ok?: string; salvo?: string; t?: string } }) {
   const me = await requireUser();
   if (!can(me, "ADMIN")) redirect("/contas?erro=" + encodeURIComponent("Apenas administradores gerenciam usuários."));
-  const users = await prisma.user.findMany({ orderBy: { name: "asc" } });
+  const [users, perfis] = await Promise.all([
+    prisma.user.findMany({ orderBy: { name: "asc" } }),
+    prisma.accessProfile.findMany({ orderBy: { name: "asc" }, select: { id: true, name: true } }),
+  ]);
   const salvo = users.some((u) => u.id === searchParams.salvo) ? searchParams.salvo : undefined;
 
   return (
@@ -63,6 +84,7 @@ export default async function Usuarios({ searchParams }: { searchParams: { erro?
           <input name="email" type="email" className="input" placeholder="E-mail" required />
           <input name="password" type="password" className="input" placeholder="Senha (mín. 6 caracteres)" required minLength={6} autoComplete="new-password" />
         </div>
+        <CampoPerfil perfis={perfis} />
         <PermissionChecks />
         <TelaChecks />
         <button className="btn btn-primary">Criar usuário</button>
@@ -88,6 +110,7 @@ export default async function Usuarios({ searchParams }: { searchParams: { erro?
                 <input id={`email-${u.id}`} name="email" type="email" className="input" defaultValue={u.email} required />
               </div>
             </div>
+            <CampoPerfil perfis={perfis} selected={u.profileId} />
             <PermissionChecks selected={u.permissions} />
             <TelaChecks selected={u.telas} />
             <div className="flex flex-wrap items-center gap-3">

@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { prisma } from "@/lib/db";
-import { exigirTela, requireUser } from "@/lib/auth";
+import { exigirRotina, exigirTela, requireUser } from "@/lib/auth";
+import { podeRotina } from "@/lib/menu";
 import { SubmitButton } from "@/components/SubmitButton";
 import { salvarProduto } from "@/app/producao-actions";
 import { InsumosProduto } from "@/components/InsumosProduto";
@@ -10,6 +11,10 @@ import { CampoUnidade } from "@/components/CampoUnidade";
 export default async function ProdutosProducao() {
   const user = await requireUser();
   exigirTela(user, "PRODUCAO");
+  exigirRotina(user, "13");
+  // Perfil de acesso (13-Cadastrar Produtos): sem Incluir some o "+ Produto"; sem Alterar somem os botões Salvar.
+  const podeIncluir = podeRotina(user, "13", "incluir");
+  const podeAlterar = podeRotina(user, "13", "alterar");
 
   const [produtos, unidadesDb] = await Promise.all([
     prisma.product.findMany({ orderBy: { name: "asc" }, include: { inputs: true } }),
@@ -36,7 +41,7 @@ export default async function ProdutosProducao() {
       <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
         <div><Link href="/producao" className="btn">Voltar para Produção</Link></div>
         <h1 className="text-center text-lg font-semibold">Produtos e insumos</h1>
-        <div className="flex justify-end"><NovoProdutoModal produtos={produtos.map((p) => ({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active }))} unidades={unidades} /></div>
+        <div className="flex justify-end">{podeIncluir && <NovoProdutoModal produtos={produtos.map((p) => ({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active }))} unidades={unidades} />}</div>
       </div>
 
       <section className="space-y-2">
@@ -57,7 +62,7 @@ export default async function ProdutosProducao() {
                 <input type="hidden" name="temInsumos" value="1" />
                 <div className="flex flex-wrap items-center gap-3">
                   {campos(p)}
-                  <SubmitButton className="btn btn-primary ml-auto" pendingText="Salvando…">Salvar</SubmitButton>
+                  {podeAlterar && <SubmitButton className="btn btn-primary ml-auto" pendingText="Salvando…">Salvar</SubmitButton>}
                 </div>
                 <div>
                   <div className="label">Insumos deste produto</div>

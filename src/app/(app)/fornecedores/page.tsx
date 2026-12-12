@@ -2,7 +2,8 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { can, exigirTela, requireUser } from "@/lib/auth";
+import { can, exigirRotina, exigirTela, requireUser } from "@/lib/auth";
+import { podeRotina } from "@/lib/menu";
 import { maskCep, maskDocumento, maskTelefone } from "@/lib/documentos";
 import { ListaFiltrada, type ItemLista } from "@/components/ListaFiltrada";
 import { IconeEditar } from "@/components/Icones";
@@ -13,6 +14,7 @@ export default async function Fornecedores({ searchParams: sp }: { searchParams:
   const user = await requireUser();
   if (!can(user, "LANCAR")) redirect("/contas?erro=" + encodeURIComponent("Você não tem permissão para gerenciar fornecedores."));
   exigirTela(user, "FORNECEDORES");
+  exigirRotina(user, "12");
 
   // Sem filtro, mostra só os ativos. "todos" e "inativos" mudam isso.
   const situacao = sp.situacao === "todos" || sp.situacao === "inativos" ? sp.situacao : "ativos";
@@ -66,7 +68,7 @@ export default async function Fornecedores({ searchParams: sp }: { searchParams:
     <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-lg font-semibold">Fornecedores</h1>
-        <Link href="/fornecedores/novo" className="btn btn-primary">Novo fornecedor</Link>
+        {podeRotina(user, "12", "incluir") && <Link href="/fornecedores/novo" className="btn btn-primary">Novo fornecedor</Link>}
       </div>
 
       <ListaFiltrada

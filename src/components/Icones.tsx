@@ -47,3 +47,13 @@ export const IconeSetaEsquerda = (p: P) => <Svg {...p}><path d="m15 18-6-6 6-6" 
 
 /** Seta para a direita */
 export const IconeSetaDireita = (p: P) => <Svg {...p}><path d="m9 18 6-6-6-6" /></Svg>;
+
+/** Menu (hambúrguer) */
+export const IconeMenu = (p: P) => <Svg {...p}><path d="M4 6h16" /><path d="M4 12h16" /><path d="M4 18h16" /></Svg>;
+
+/** Estrela (favorito): `cheia` = favoritado. */
+export const IconeEstrela = ({ cheia, className = "h-4 w-4" }: P & { cheia?: boolean }) => (
+  <svg className={className} viewBox="0 0 24 24" fill={cheia ? "currentColor" : "none"} stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
+  </svg>
+);
