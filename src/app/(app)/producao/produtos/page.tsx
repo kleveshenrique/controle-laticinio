@@ -7,6 +7,9 @@ import { salvarProduto } from "@/app/producao-actions";
 import { InsumosProduto } from "@/components/InsumosProduto";
 import { NovoProdutoModal } from "@/components/NovoProdutoModal";
 import { CampoUnidade } from "@/components/CampoUnidade";
+import { brl, custoBR, custoCampo } from "@/lib/format";
+import { TabelaInsumos } from "@/components/TabelaInsumos";
+import { ExcluirProduto } from "@/components/ExcluirProduto";
 
 export default async function ProdutosProducao() {
   const user = await requireUser();
@@ -15,11 +18,33 @@ export default async function ProdutosProducao() {
   // Perfil de acesso (13-Cadastrar Produtos): sem Incluir some o "+ Produto"; sem Alterar somem os botões Salvar.
   const podeIncluir = podeRotina(user, "13", "incluir");
   const podeAlterar = podeRotina(user, "13", "alterar");
+  // Excluir produto acabado ou insumo: só ADMIN.
+  const admin = user.permissions.includes("ADMIN");
 
-  const [produtos, unidadesDb] = await Promise.all([
-    prisma.product.findMany({ orderBy: { name: "asc" }, include: { inputs: true } }),
+  const [produtos, unidadesDb, concluidas] = await Promise.all([
+    prisma.product.findMany({ orderBy: { name: "asc" }, include: { inputs: true, _count: { select: { productionOrders: true, consumptions: true, usedIn: true } } } }),
     prisma.unit.findMany({ orderBy: { name: "asc" } }),
+    // Ordens concluídas com produção informada: base do custo médio dos produtos acabados.
+    prisma.productionOrder.findMany({
+      where: { status: "CONCLUIDA", producedKg: { gt: 0 } },
+      select: { productId: true, producedKg: true, items: { select: { quantity: true, unitCost: true } } },
+    }),
   ]);
+
+  /**
+   * Custo médio por kg do produto acabado = soma do custo de insumos ÷ soma dos kg produzidos
+   * das ordens concluídas. Só entram ordens com pelo menos um insumo com custo.
+   */
+  const custoMedio = new Map<string, { custo: number; kg: number; ordens: number }>();
+  for (const o of concluidas) {
+    if (!o.items.some((i) => i.unitCost != null)) continue;
+    const custo = o.items.reduce((s, i) => s + (i.unitCost == null ? 0 : Math.round(Number(i.quantity) * Number(i.unitCost) * 100) / 100), 0);
+    const m = custoMedio.get(o.productId) ?? { custo: 0, kg: 0, ordens: 0 };
+    m.custo += custo;
+    m.kg += Number(o.producedKg);
+    m.ordens += 1;
+    custoMedio.set(o.productId, m);
+  }
   const unidades = unidadesDb.map((u) => ({ id: u.id, name: u.name, symbol: u.symbol }));
   const insumos = produtos.filter((p) => p.kind === "INSUMO");
   const acabados = produtos.filter((p) => p.kind === "ACABADO");
@@ -41,13 +66,14 @@ export default async function ProdutosProducao() {
       <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
         <div><Link href="/producao" className="btn">Voltar para Produção</Link></div>
         <h1 className="text-center text-lg font-semibold">Produtos e insumos</h1>
-        <div className="flex justify-end">{podeIncluir && <NovoProdutoModal produtos={produtos.map((p) => ({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active }))} unidades={unidades} />}</div>
+        <div className="flex justify-end">{podeIncluir && <NovoProdutoModal produtos={produtos.map((p) => ({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active, custo: custoCampo(p.cost) }))} unidades={unidades} />}</div>
       </div>
 
       <section className="space-y-2">
         <h2 className="text-sm font-semibold">Produtos acabados e seus insumos</h2>
         {acabados.length === 0 && <p className="text-sm text-muted">Nenhum produto acabado cadastrado.</p>}
         {acabados.map((p) => {
+          const m = custoMedio.get(p.id);
           return (
             // Recolhido: clicar no produto mostra os dados e a lista de insumos. key fixa mantém aberto depois de salvar.
             <details key={p.id} className="card group">
@@ -55,6 +81,15 @@ export default async function ProdutosProducao() {
                 <span className="text-muted transition-transform group-open:rotate-90">▸</span>
                 <span className={`text-sm font-medium ${p.active ? "" : "text-muted line-through"}`}>{p.name}</span>
                 <span className="text-xs text-muted">({p.unit})</span>
+                {m && (
+                  <span
+                    className="rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium"
+                    title={`Custo de insumos ÷ produção informada em ${m.ordens} ordem(ns) concluída(s): ${brl(m.custo)} / ${m.kg.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} kg`}
+                  >
+                    Custo médio: {brl(m.custo / m.kg)}/kg
+                    <span className="text-muted"> ({m.ordens} {m.ordens === 1 ? "ordem" : "ordens"})</span>
+                  </span>
+                )}
                 <span className="ml-auto text-xs text-muted">{p.inputs.length} insumo(s)</span>
               </summary>
               <form action={salvarProduto} className="space-y-3 border-t border-line p-3">
@@ -62,7 +97,10 @@ export default async function ProdutosProducao() {
                 <input type="hidden" name="temInsumos" value="1" />
                 <div className="flex flex-wrap items-center gap-3">
                   {campos(p)}
-                  {podeAlterar && <SubmitButton className="btn btn-primary ml-auto" pendingText="Salvando…">Salvar</SubmitButton>}
+                  <div className="ml-auto flex gap-2">
+                    {admin && <ExcluirProduto id={p.id} nome={p.name} usos={p._count.productionOrders} />}
+                    {podeAlterar && <SubmitButton className="btn btn-primary" pendingText="Salvando…">Salvar</SubmitButton>}
+                  </div>
                 </div>
                 <div>
                   <div className="label">Insumos deste produto</div>
@@ -79,6 +117,25 @@ export default async function ProdutosProducao() {
             </details>
           );
         })}
+      </section>
+
+      {/* Todos os insumos com unidade e custo; duplo clique no custo altera direto na célula (exige Alterar na rotina 13). */}
+      <section className="space-y-2">
+        <h2 className="text-sm font-semibold">Insumos cadastrados ({insumos.length})</h2>
+        <TabelaInsumos
+          editavel={podeAlterar}
+          admin={admin}
+          insumos={insumos.map((i) => ({
+            id: i.id,
+            name: i.name,
+            unit: i.unit,
+            active: i.active,
+            custo: i.cost == null ? "" : custoBR(i.cost),
+            custoCampo: custoCampo(i.cost),
+            usos: i._count.consumptions,
+            produtos: i._count.usedIn,
+          }))}
+        />
       </section>
     </div>
   );

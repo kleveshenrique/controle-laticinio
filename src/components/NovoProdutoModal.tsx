@@ -5,9 +5,10 @@ import { SubmitButton } from "@/components/SubmitButton";
 import { salvarProduto } from "@/app/producao-actions";
 import { CampoUnidade, type Unidade } from "@/components/CampoUnidade";
 
-type Produto = { id: string; name: string; kind: "ACABADO" | "INSUMO"; unit: string; active: boolean };
+/** custo: custo unitário do insumo no formato do campo ("2,35"; vazio = sem custo). */
+type Produto = { id: string; name: string; kind: "ACABADO" | "INSUMO"; unit: string; active: boolean; custo: string };
 
-const vazio = { id: "", name: "", kind: "ACABADO" as Produto["kind"], unit: "", active: true };
+const vazio = { id: "", name: "", kind: "ACABADO" as Produto["kind"], unit: "", active: true, custo: "" };
 const TIPO = { ACABADO: "Produto acabado", INSUMO: "Insumo" };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLocaleUpperCase("pt-BR");
 
@@ -33,7 +34,7 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
   // A lista mostra só cadastros do tipo selecionado (Produto acabado ou Insumo).
   const doTipo = produtos.filter((p) => p.kind === f.kind);
   const parecidos = todos ? doTipo : !editando && termo.length >= 2 ? doTipo.filter((p) => p.name.includes(termo)).slice(0, 6) : [];
-  const alterar = (p: Produto) => setF({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active });
+  const alterar = (p: Produto) => setF({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active, custo: p.custo });
 
   return (
     <>
@@ -105,6 +106,21 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
               <input type="checkbox" name="active" checked={f.active} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Ativo
             </label>
           </div>
+          {f.kind === "INSUMO" && (
+            <div>
+              <label className="label" htmlFor="np-custo">Custo unitário (R${f.unit ? ` por ${f.unit}` : ""})</label>
+              <input
+                id="np-custo"
+                name="cost"
+                className="input"
+                inputMode="decimal"
+                placeholder="0,00"
+                value={f.custo}
+                onChange={(e) => setF({ ...f, custo: e.target.value })}
+              />
+              <p className="mt-1 text-xs text-muted">Sugerido nas novas ordens de produção para calcular o custo dos insumos (até 5 casas decimais).</p>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <button type="button" className="btn" onClick={fechar}>Cancelar</button>
             <SubmitButton pendingText="Salvando…">{editando ? "Salvar alterações" : exato ? "Alterar existente" : "Cadastrar"}</SubmitButton>

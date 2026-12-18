@@ -7,9 +7,11 @@ import { SubmitButton } from "@/components/SubmitButton";
 import { toast } from "@/components/Toast";
 import { ConfirmarDialog } from "@/components/ConfirmarDialog";
 import { IconeExcluir } from "@/components/Icones";
+import { brl, parseDecimalBR } from "@/lib/format";
 import { adicionarInsumoProduto, atualizarOrdemProducao, criarOrdemProducao, removerInsumoProduto } from "@/app/producao-actions";
 
-type Insumo = { id: string; name: string; unit: string };
+/** custo: custo unitário do cadastro, já no formato do campo ("2,35"; vazio = sem custo). */
+type Insumo = { id: string; name: string; unit: string; custo: string };
 type Produto = { id: string; name: string; insumos: Insumo[] };
 /** Ordem sendo editada (quantidade de cada insumo já formatada). */
 export type OrdemEdicao = {
@@ -19,6 +21,7 @@ export type OrdemEdicao = {
   productName: string;
   date: string;
   notes: string;
+  /** custo: custo unitário gravado na ordem (ou o do cadastro, se a ordem ainda não tinha custo). */
   itens: (Insumo & { qtd: string })[];
 };
 
@@ -76,6 +79,18 @@ export function NovaOrdemProducao({
     router.refresh();
   };
   const qtdInicial = (id: string) => (doProduto ? ordem!.itens.find((i) => i.id === id)?.qtd : undefined);
+  // Custo: o gravado na ordem (edição) ou o do cadastro do insumo.
+  const custoInicial = (i: Insumo) => (doProduto ? ordem!.itens.find((x) => x.id === i.id)?.custo : undefined) ?? i.custo;
+  // Valores digitados (quantidade e custo) para calcular os totais na hora. Chave: "qtd_<produto>_<insumo>" / "custo_<produto>_<insumo>".
+  const [digitado, setDigitado] = useState<Record<string, string>>({});
+  const valor = (campo: "qtd" | "custo", i: Insumo) => digitado[`${campo}_${produtoId}_${i.id}`] ?? (campo === "qtd" ? qtdInicial(i.id) ?? "" : custoInicial(i));
+  const digitar = (campo: "qtd" | "custo", i: Insumo, v: string) => setDigitado((d) => ({ ...d, [`${campo}_${produtoId}_${i.id}`]: v }));
+  /** Total da linha (quantidade × custo); null se faltar algum dos dois ou for inválido. */
+  const totalLinha = (i: Insumo) => {
+    const q = parseDecimalBR(valor("qtd", i), 3);
+    const c = parseDecimalBR(valor("custo", i), 5);
+    return q === null || c === null || Number.isNaN(q) || Number.isNaN(c) ? null : Math.round(q * c * 100) / 100;
+  };
 
   const [buscando, setBuscando] = useState(false);
   const [busca, setBusca] = useState("");
@@ -176,6 +191,8 @@ export function NovaOrdemProducao({
                   <th className="th">Insumo</th>
                   <th className="th w-48">Quantidade consumida</th>
                   <th className="th w-16">Un.</th>
+                  <th className="th w-40">Custo unit. (R$)</th>
+                  <th className="th w-36 text-right">Total</th>
                   <th className="th w-12"><span className="sr-only">Remover</span></th>
                 </tr>
               </thead>
@@ -186,7 +203,8 @@ export function NovaOrdemProducao({
                     <td className="td">
                       <input
                         name={`qtd_${i.id}`}
-                        defaultValue={qtdInicial(i.id)}
+                        value={valor("qtd", i)}
+                        onChange={(e) => digitar("qtd", i, e.target.value)}
                         inputMode="decimal"
                         className="input"
                         placeholder="0,000"
@@ -194,6 +212,19 @@ export function NovaOrdemProducao({
                       />
                     </td>
                     <td className="td text-muted">{i.unit}</td>
+                    <td className="td">
+                      <input
+                        name={`custo_${i.id}`}
+                        value={valor("custo", i)}
+                        onChange={(e) => digitar("custo", i, e.target.value)}
+                        inputMode="decimal"
+                        className="input"
+                        placeholder="0,00"
+                        title={`Custo por ${i.unit}`}
+                        aria-label={`Custo unitário de ${i.name}`}
+                      />
+                    </td>
+                    <td className="td text-right tabular-nums">{(() => { const t = totalLinha(i); return t === null ? <span className="text-muted">—</span> : brl(t); })()}</td>
                     <td className="td text-right">
                       <button
                         type="button"
@@ -209,6 +240,13 @@ export function NovaOrdemProducao({
                   </tr>
                 ))}
               </tbody>
+              <tfoot className="bg-paper">
+                <tr>
+                  <td className="td text-right font-semibold" colSpan={5}>Custo total de insumos</td>
+                  <td className="td text-right font-semibold tabular-nums">{brl(produto.insumos.reduce((s, i) => s + (totalLinha(i) ?? 0), 0))}</td>
+                  <td className="td" />
+                </tr>
+              </tfoot>
             </table>
           </div>
         ))}

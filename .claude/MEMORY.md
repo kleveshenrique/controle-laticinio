@@ -34,7 +34,7 @@ Princípio central: **segregação de funções** — quem lança não aprova, q
 - Fuso de referência: `America/Fortaleza` (`todayISO`), datas `@db.Date` gravadas como `YYYY-MM-DDT00:00:00.000Z`.
 
 ### Variáveis de ambiente (`.env.example`)
-`DATABASE_URL`, `AUTH_SECRET`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `AWS_REGION`, `S3_BUCKET`, `S3_PREFIX` (opcional, padrão `anexos`), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
+`DATABASE_URL` (Neon **pooler**: precisa de `&pgbouncer=true` — sem isso, depois de uma migration que muda tipo de coluna dá `cached plan must not change result type`), `AUTH_SECRET`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `AWS_REGION`, `S3_BUCKET`, `S3_PREFIX` (opcional, padrão `anexos`), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
 
 ### Scripts npm
 | Script | O que faz |
@@ -115,10 +115,10 @@ src/
 | `QuoteAttachment` | Arquivos da proposta (S3). |
 | `PurchaseOrderRejection` | Histórico de rejeições da ordem (com cancelamento da rejeição). |
 | `PurchaseOrderNote` | Observações do histórico da ordem (ex.: estorno de cancelamento). |
-| `Product` | Produto acabado ou insumo: `name` único (MAIÚSCULAS), `kind`, `unit` (sigla de `Unit`), `active`. |
+| `Product` | Produto acabado ou insumo: `name` único (MAIÚSCULAS), `kind`, `unit` (sigla de `Unit`), `cost` (Decimal 14,5, custo unitário do insumo em R$ por unidade, opcional), `active`. |
 | `ProductInput` | Insumos pré-configurados de um produto acabado (`@@unique[productId, inputId]`). |
 | `ProductionOrder` | Ordem de produção: `number` único (texto), produto, `date`, status, `notes`, `producedKg` (Decimal 14,3), `producedPieces`. |
-| `ProductionOrderItem` | Consumo de insumo na ordem (`quantity` Decimal 14,3). |
+| `ProductionOrderItem` | Consumo de insumo na ordem (`quantity` Decimal 14,3; `unitCost` Decimal 14,5 = custo unitário gravado na ordem, total = quantity × unitCost). |
 | `Unit` | Unidade de medida: `name` (ex.: QUILOGRAMA) e `symbol` (ex.: KG), ambos únicos. |
 
 ---
@@ -143,7 +143,7 @@ Dois sistemas convivem: (1) **permissões + telas** do usuário (menu do topo, r
 - `getUser()` carrega `profile.rights` junto com o usuário (uma consulta).
 - `exigirRotina(user, codigo)` nas páginas (sem Visualizar → redirect com erro); `checarRotina(user, codigo, acao)` nas actions (UserError; **no-op para usuário sem perfil**, que segue só as regras antigas da action).
 - Aplicado em: 12 Fornecedores (lista, editar, novo, `gravarFornecedor` incl. cadastro rápido: incluir/alterar), 13 Produtos (página, `salvarProduto`, `adicionar/removerInsumoProduto` = alterar; esconde "+ Produto" e "Salvar"), páginas provisórias (11, 14, 17, 21, 22, 3–6). 15 Usuários e 16 Perfis continuam exigindo ADMIN.
-- Ainda não existem ações de exclusão em Fornecedores/Produtos (usam ativo/inativo = alterar); "Excluir" fica pronto para os módulos novos.
+- Exclusão: produtos acabados e insumos podem ser excluídos **só por ADMIN**; com movimentação em ordens, confirmação extra ("Excluir mesmo assim") e a movimentação é apagada junto; Fornecedores continuam só com ativo/inativo (= alterar).
 - **Ao implementar um módulo novo**: `exigirRotina` na página e `checarRotina(user, codigo, "incluir"|"alterar"|"excluir")` em cada action.
 
 ### Regras de segurança/negócio transversais
@@ -224,17 +224,27 @@ Helpers internos relevantes: `buscarCadastros`, `chavePix`, `lerPdfs`, `tipoDoAr
 Telas: `/producao` (ordens) e `/producao/produtos` (produtos e insumos). Acesso: tela `PRODUCAO` marcada no perfil (não depende de permissão de ação).
 
 ### Server actions — `src/app/producao-actions.ts`
-- `salvarProduto` — cria/edita produto (`ACABADO` ou `INSUMO`), nome em MAIÚSCULAS, unidade obrigatória e cadastrada; para acabados grava a lista de insumos pré-configurados.
+- `salvarProduto` — cria/edita produto (`ACABADO` ou `INSUMO`), nome em MAIÚSCULAS, unidade obrigatória e cadastrada; para insumos grava o **custo unitário** (`cost`, até 5 casas, vazio = sem custo; só altera se o campo vier no formulário); para acabados grava a lista de insumos pré-configurados.
+- `excluirProduto(id, mesmoAssim)` — exclui produto acabado ou insumo, **só ADMIN**; apaga a configuração de insumos (cascade; no insumo, some dos produtos acabados onde estava configurado). Com movimentação só exclui com `mesmoAssim`: **acabado → exclui também as ordens de produção dele**; **insumo → remove seus lançamentos das ordens** (muda o custo delas). Botão `ExcluirProduto` (confirmação; com movimentação mostra aviso em vermelho e o botão vira "Excluir mesmo assim"): ao lado de Salvar no produto acabado e ícone de lixeira na tabela de insumos de `/producao/produtos`.
+- `atualizarCustoInsumo(id, valor)` — edição inline do custo unitário do insumo (tabela de insumos em `/producao/produtos`); até 5 casas, vazio = sem custo; exige Alterar na rotina 13. Ordens já gravadas não mudam.
 - `adicionarInsumoProduto` / `removerInsumoProduto` — ajusta a configuração de insumos direto pela ordem de produção ("+ Insumos" / lixeira); ordens já gravadas não mudam.
 - `criarUnidade(nome, sigla)` — cadastra unidade sem sair da página (sigla ≤ 10, únicos).
-- `criarOrdemProducao` — número (único), produto acabado, data, observações e quantidades por insumo (`qtd_<inputId>`, aceita `1.234,5`, até 3 casas; 0/vazio = não consumido).
+- `criarOrdemProducao` — número (único), produto acabado, data, observações, quantidades por insumo (`qtd_<inputId>`, aceita `1.234,5`, até 3 casas; 0/vazio = não consumido) e custo unitário por insumo (`custo_<inputId>`, até 5 casas, vem preenchido com o custo do cadastro e pode ser alterado; gravado em `unitCost` — mudar o custo do cadastro depois não altera ordens já gravadas).
 - `atualizarOrdemProducao` — só ordens INICIADAS; substitui os itens.
 - `atualizarQtdInsumoOrdem(itemId, valor)` — edição inline da quantidade de um insumo.
+- `atualizarCustoItemOrdem(itemId)` / `atualizarCustosOrdem(ordemId)` — **só ADMIN**: recalcula o `unitCost` de um insumo / de todos os insumos da ordem com o custo atual do cadastro (`Product.cost`); vale para ordens iniciadas e concluídas; insumos sem custo cadastrado não são alterados.
 - `concluirOrdemProducao` — exige **kg de queijo produzido** (> 0) e **nº de peças** (inteiro > 0) → CONCLUIDA.
-- `alterarStatusProducao` — só reabre (CONCLUIDA → INICIADA), exige `PRODUCAO_REABRIR` (ou ADMIN); mantém kg/peças.
+- `alterarStatusProducao` — só reabre (CONCLUIDA → INICIADA), exige `PRODUCAO_REABRIR` (ou ADMIN); **exclui kg e peças** (`producedKg`/`producedPieces` = null), que devem ser informados de novo ao concluir. Botão `ReabrirOrdemProducao` pede confirmação avisando isso (insumos e custos são mantidos).
 - `excluirOrdemProducao` — iniciada: qualquer usuário da tela; concluída: exige `PRODUCAO_EXCLUIR_CONCLUIDA` (ou ADMIN).
 
-Tela `/producao`: abas Iniciadas/Concluídas (com contagem), filtro por data (`de`/`ate`), sugere o próximo número de ordem, formulário de nova ordem (`?nova=`) e edição (`?editar=`).
+Tela `/producao`: abas Iniciadas/Concluídas (com contagem), filtro por data (`de`/`ate`) — **Concluídas abre por padrão no dia de hoje** (sem `de`/`ate` na URL), **Iniciadas abre sem datas**; as abas não carregam as datas; "Limpar" em Concluídas usa `?de=&ate=` (vazios = todas); o filtro (`FiltroDatasProducao`) atualiza a lista sozinho ao alterar as datas (sem botão Filtrar, espera de 400 ms, `router.replace`); a contagem da outra aba usa o padrão dela, sugere o próximo número de ordem, formulário de nova ordem (`?nova=`) e edição (`?editar=`).
+
+**Custo de insumos:**
+- Formulário da ordem: colunas Quantidade, Un., Custo unit. (R$), Total (qtd × custo, calculado ao digitar) e rodapé "Custo total de insumos". Na edição usa o custo gravado; ordens antigas sem custo sugerem o custo atual do cadastro.
+- Lista de ordens: etiquetas separadas **Produção** (kg · peças), **Insumos** (custo total) e, só nas **concluídas** com kg > 0 e custo, **Custo médio** (R$/kg, destacada); na aba **Concluídas**, cards de resumo no topo (respeitam o filtro de datas, sem o limite de 200 da lista): Produção total (kg, peças, nº de ordens), Insumos (custo total) e Custo médio/kg (Σ custo ÷ Σ kg das ordens com kg e custo); ao expandir, tabela com custo unitário, total por insumo e total geral. **ADMIN** vê o botão "Atualizar todos os custos" (cabeçalho dos insumos) e um botão ⟳ por insumo; custo diferente do cadastro fica em âmbar (tooltip com o custo atual) e os botões ficam destacados.
+- Cadastro do insumo (modal "+ Produto", tipo Insumo): campo "Custo unitário (R$ por <unidade>)".
+- `/producao/produtos`: cada produto acabado mostra **Custo médio por kg** = Σ custo de insumos ÷ Σ kg produzidos das ordens **concluídas** com kg > 0 e ao menos um insumo com custo (média ponderada pela produção).
+- `/producao/produtos`: abaixo dos produtos acabados, tabela **Insumos cadastrados** (nome, unidade, custo unitário; inativos riscados). Duplo clique no custo vira campo (Enter/sair salva, Esc cancela) — componente `TabelaInsumos`.
 
 ---
 
@@ -299,7 +309,7 @@ Regras:
 | `errors.ts` | `UserError` — erro de regra exibido ao usuário. |
 | `db.ts` | `prisma` singleton. |
 | `auth.ts`, `permissions.ts`, `telas.ts` | Ver seção 5. |
-| `format.ts` | `STATUS` (rótulos/cores de contas), `APROVADA_SEM_ENVIO`, `brl`, `dateBR`, `dateTimeBR`, `todayISO`, `parseMoney`, `maskMoney`, `ehPix`, `formaPagamentoTexto`, `lerParcelas`, `boletosDoPlano`, `dividirCentavos`, `descricaoSemParcela`. |
+| `format.ts` | `STATUS` (rótulos/cores de contas), `APROVADA_SEM_ENVIO`, `brl`, `dateBR`, `dateTimeBR`, `todayISO`, `parseMoney`, `parseDecimalBR`, `custoBR`, `custoCampo`, `maskMoney`, `ehPix`, `formaPagamentoTexto`, `lerParcelas`, `boletosDoPlano`, `dividirCentavos`, `descricaoSemParcela`. |
 | `parcelamento.ts` | `codigosParcelamento`, `comNotasDaPrimeiraParcela`, `parcelasAtivas`, `numeroParcela`, `parcelasComBoletos`. |
 | `anexos.ts` | Limites (`MAX_ANEXOS=3`, `MAX_PDF_MB=5`), tipos aceitos, `podeAnexar`, `motivoNaoAnexa`, `TIPOS_ANEXO`. |
 | `storage.ts` | S3: `enviarPdf`, `copiarPdf`, `lerArquivo`, `enviarAvatar`, `excluirPdfs`, `removerPdfs`, `apagarTodosPdfsDefinitivo`, `comPdfsNoS3`. |
@@ -316,7 +326,7 @@ Regras:
 - **Anexos**: `Anexos`, `AnexosEditor`, `GerenciarAnexos`, `PdfPicker`.
 - **Pagamentos**: `PagarConta`, `EstornarPagamento`, `AdicionarObservacao`, `Observacoes`, `ObsRecolhivel`.
 - **Ordens de compra**: `AcoesOrdem`, `EditarExcluirOrdem`, `EstornarCancelamentoOrdem`, `ExcluirOrdemCancelada`, `NovaCotacao`, `IncluirCotacao`, `EditarCotacao`, `OrdensEmCotacao`, `SecoesAprovacaoOrdens`.
-- **Produção**: `NovaOrdemProducao`, `LinhaOrdemProducao`, `ConcluirOrdemProducao`, `ExcluirOrdemProducao`, `InsumosProduto`, `NovoProdutoModal`, `CampoUnidade`.
+- **Produção**: `NovaOrdemProducao`, `LinhaOrdemProducao`, `ConcluirOrdemProducao`, `ExcluirOrdemProducao`, `InsumosProduto`, `TabelaInsumos`, `FiltroDatasProducao`, `NovoProdutoModal`, `CampoUnidade`.
 - **Cadastros**: `FornecedorForm`, `CadastroRapido`, `CampoCategoria`.
 - **UI genérica**: `ConfirmarDialog`, `MotivoDialog`, `Toast`, `SubmitButton`, `CampoBusca`, `CampoBuscaForm`, `AreaBusca`, `ListaFiltrada`, `FiltroAutomatico`, `CheckAll`, `TextoResumido`, `CampoSenha`, `Icones`.
 - **Perfis**: `ArvoreDireitos` (árvore MENU × V/I/A/E; linha de menu e cabeçalho marcam em lote, estado parcial; I/A/E marcam V, desmarcar V limpa a linha; envia JSON em `direitos`), `ExcluirPerfil`.
@@ -329,7 +339,7 @@ Regras:
 - Idioma do domínio, UI, mensagens e nomes de funções: **português (pt-BR)**. Campos do banco em inglês.
 - Mutações sempre em **Server Actions**; formulários usam `run()` e devolvem para a mesma tela preservando filtros. Actions chamadas por componentes client sem redirect retornam `{ ok, erro }`.
 - Erros de regra: `throw new UserError("mensagem")`.
-- Valores monetários `Decimal(14,2)`; quantidades de produção `Decimal(14,3)`; parse de entrada pt-BR (`parseMoney`, `parseQtd`).
+- Valores monetários `Decimal(14,2)`; quantidades de produção `Decimal(14,3)`; custo unitário de insumo `Decimal(14,5)`; parse de entrada pt-BR (`parseMoney`, `parseQtd`, `parseDecimalBR`).
 - Nomes de produtos/insumos/unidades em MAIÚSCULAS.
 - Nova migration: pasta `prisma/migrations/AAAAMMDDHHMMSS_nome/`.
 - Nova tela de menu: adicionar em `TELAS` (`lib/telas.ts`) e usar `exigirTela` na página.
@@ -338,7 +348,7 @@ Regras:
 
 ## 12. Pendências / próximos passos sugeridos
 - Aviso por e-mail aos aprovadores; exportação para Excel.
-- Produção: rendimento (litros de leite por kg de queijo), custo por lote a partir dos insumos, estoque de insumos e de produto acabado, lote/validade.
+- Produção: rendimento (litros de leite por kg de queijo), estoque de insumos e de produto acabado, lote/validade.
 
 ---
 
@@ -348,6 +358,19 @@ A cada alteração no projeto, atualizar: a seção afetada (modelo, actions, te
 ## 14. Histórico de alterações
 | Data | Alteração |
 |---|---|
+| 2026-12-18 | Excluir produto/insumo com movimentação: aviso e "Excluir mesmo assim" (acabado apaga as ordens dele; insumo sai das ordens). |
+| 2026-12-18 | Excluir produto acabado e insumo em `/producao/produtos` (`excluirProduto`, `ExcluirProduto`), só ADMIN e só sem uso em ordens de produção. |
+| 2026-12-18 | Reabrir ordem de produção: confirmação avisando que kg e peças serão excluídos, e a action passa a apagá-los (`ReabrirOrdemProducao`). |
+| 2026-12-18 | Filtro de datas da Produção atualiza a lista automaticamente (componente `FiltroDatasProducao`, sem botão Filtrar). |
+| 2026-12-18 | Produção: aba Concluídas abre filtrada no dia atual; Iniciadas sem datas; Limpar em Concluídas mostra todas. |
+| 2026-12-18 | Aba Concluídas da Produção: resumo no topo com produção total, custo de insumos e custo médio/kg das ordens filtradas. |
+| 2026-12-18 | Lista de ordens: etiquetas separadas Produção, Insumos e Custo médio/kg (este só nas concluídas). |
+| 2026-12-18 | Atualizar custo dos insumos da ordem pelo cadastro (por insumo e da ordem toda), só ADMIN — actions `atualizarCustoItemOrdem` / `atualizarCustosOrdem`, ícone `IconeAtualizar`. |
+| 2026-12-18 | `DATABASE_URL` com `pgbouncer=true` (pooler do Neon) — corrige erro "cached plan must not change result type" após a migration de 5 casas. |
+| 2026-12-18 | Tabela "Insumos cadastrados" em `/producao/produtos` com edição do custo por duplo clique (`TabelaInsumos`, action `atualizarCustoInsumo`). |
+| 2026-12-18 | Custo unitário dos insumos com até 5 casas decimais (Decimal 14,5) — migration `20261218140000_custo_insumos_5_casas` (a `custo_insumos` original foi aplicada com 14,4). |
+| 2026-12-18 | Custo médio do produto acabado passa a ser só por kg (removido R$/peça). |
+| 2026-12-18 | Custo de insumos: `Product.cost` e `ProductionOrderItem.unitCost` (migration `20261218120000_custo_insumos`); custo unitário/total por insumo e custo total na ordem de produção; custo médio (R$/kg) do produto acabado em `/producao/produtos`. Helpers `parseDecimalBR`, `custoBR`, `custoCampo` em `lib/format.ts`. |
 | 2026-12-12 | Menu ☰ e campo de código restritos ao usuário Kleves enquanto em desenvolvimento (`MENU_LIBERADO_PARA`). |
 | 2026-12-12 | Perfis de acesso (16-Cadastrar Perfil): árvore de menus/submenus com Visualizar/Incluir/Alterar/Excluir, perfil no cadastro de usuário, checagem em páginas/actions das rotinas. Migration `20261212130000_access_profiles`. |
 | 2026-12-12 | "Perfil Veículos" substituído por 16-Cadastrar Perfil (`/perfis`) e 17-Cadastrar Veículos (`/veiculos`), ambos provisórios. |

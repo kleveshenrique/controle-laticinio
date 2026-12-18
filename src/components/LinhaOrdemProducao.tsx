@@ -1,20 +1,63 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { atualizarQtdInsumoOrdem } from "@/app/producao-actions";
+import { toast } from "@/components/Toast";
+import { IconeAtualizar } from "@/components/Icones";
+import { atualizarCustoItemOrdem, atualizarCustosOrdem, atualizarQtdInsumoOrdem } from "@/app/producao-actions";
 
-/** qtd: para exibir ("1.234,5"); qtdCampo: para editar, sem separador de milhar ("1234,5"). */
-export type InsumoOrdem = { id: string; name: string; unit: string; qtd: string; qtdCampo: string };
+/**
+ * qtd: para exibir ("1.234,5"); qtdCampo: para editar, sem separador de milhar ("1234,5").
+ * custo / total: custo unitário e total (qtd × custo) já formatados em R$; vazio = sem custo informado.
+ * custoCadastro: custo atual do cadastro do insumo (R$; vazio = sem custo); difere: custo da ordem ≠ custo do cadastro.
+ */
+export type InsumoOrdem = {
+  id: string;
+  name: string;
+  unit: string;
+  qtd: string;
+  qtdCampo: string;
+  custo: string;
+  total: string;
+  custoCadastro: string;
+  difere: boolean;
+};
 
 /**
  * Item da lista de ordens de produção. Clicar na linha mostra/esconde os insumos
  * (com as quantidades) logo abaixo. Cliques em botões, links e formulários não alternam.
  * Com `editavel` (ordem iniciada), clicar na quantidade permite alterá-la ali mesmo.
  */
-export function LinhaOrdemProducao({ children, insumos, editavel = false }: { children: ReactNode; insumos: InsumoOrdem[]; editavel?: boolean }) {
+export function LinhaOrdemProducao({
+  children,
+  ordemId,
+  insumos,
+  custoTotal = "",
+  editavel = false,
+  admin = false,
+}: {
+  children: ReactNode;
+  ordemId: string;
+  /** ADMIN: mostra os botões de atualizar custo pelo cadastro (por insumo e da ordem toda). */
+  admin?: boolean;
+  insumos: InsumoOrdem[];
+  /** Custo total de insumos da ordem (R$ formatado); vazio = nenhum insumo com custo. */
+  custoTotal?: string;
+  editavel?: boolean;
+}) {
   const [aberto, setAberto] = useState(false);
   const alternar = () => setAberto((v) => !v);
+  const router = useRouter();
+  const [atualizando, iniciar] = useTransition();
+  /** Recalcula o custo pelo cadastro: um insumo (itemId) ou todos da ordem. */
+  const atualizarCusto = (itemId?: string) =>
+    iniciar(async () => {
+      const r = itemId ? await atualizarCustoItemOrdem(itemId) : await atualizarCustosOrdem(ordemId);
+      if (!r.ok) return toast("erro", r.erro);
+      toast("ok", r.msg);
+      router.refresh();
+    });
+  const algumDifere = insumos.some((i) => i.difere);
 
   return (
     <li
@@ -29,11 +72,33 @@ export function LinhaOrdemProducao({ children, insumos, editavel = false }: { ch
       {children}
       {aberto && (
         <div className="cursor-default rounded-md border border-line bg-white" onClick={(e) => e.stopPropagation()}>
-          <p className="border-b border-line px-3 py-2 text-xs font-semibold text-muted">Insumos utilizados</p>
+          <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
+            <p className="text-xs font-semibold text-muted">Insumos utilizados</p>
+            {admin && insumos.length > 0 && (
+              <button
+                type="button"
+                className={`btn py-1 text-xs ${algumDifere ? "btn-primary" : ""}`}
+                disabled={atualizando}
+                title="Recalcula o custo de todos os insumos desta ordem com o custo atual do cadastro"
+                onClick={() => atualizarCusto()}
+              >
+                <IconeAtualizar className={`h-3.5 w-3.5 ${atualizando ? "animate-spin" : ""}`} /> Atualizar todos os custos
+              </button>
+            )}
+          </div>
           {insumos.length === 0 ? (
             <p className="px-3 py-2 text-sm text-muted">Nenhum insumo lançado nesta ordem.</p>
           ) : (
             <table className="w-full text-sm">
+              <thead className="text-xs text-muted">
+                <tr className="border-b border-line">
+                  <th className="px-3 py-1.5 text-left font-medium">Insumo</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Quantidade</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Custo unit.</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Total</th>
+                  {admin && <th className="w-10 px-3 py-1.5"><span className="sr-only">Atualizar custo</span></th>}
+                </tr>
+              </thead>
               <tbody className="divide-y divide-line">
                 {insumos.map((i) => (
                   <tr key={i.id} className="transition-colors hover:bg-gray-100">
@@ -42,9 +107,41 @@ export function LinhaOrdemProducao({ children, insumos, editavel = false }: { ch
                       {editavel ? <QtdEditavel insumo={i} /> : i.qtd}{" "}
                       <span className="text-xs text-muted">{i.unit}</span>
                     </td>
+                    <td
+                      className={`px-3 py-1.5 text-right tabular-nums ${admin && i.difere ? "text-amber-700" : ""}`}
+                      title={admin && i.difere ? `Custo atual do cadastro: ${i.custoCadastro || "sem custo"}` : undefined}
+                    >
+                      {i.custo || <span className="text-muted">—</span>}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">{i.total || <span className="text-muted">—</span>}</td>
+                    {admin && (
+                      <td className="px-3 py-1.5 text-right">
+                        <button
+                          type="button"
+                          className={`btn btn-icon ${i.difere ? "btn-primary" : ""}`}
+                          disabled={atualizando || !i.custoCadastro}
+                          title={
+                            i.custoCadastro
+                              ? `Atualizar com o custo atual do cadastro (${i.custoCadastro})`
+                              : `${i.name} não tem custo cadastrado`
+                          }
+                          aria-label={`Atualizar custo de ${i.name}`}
+                          onClick={() => atualizarCusto(i.id)}
+                        >
+                          <IconeAtualizar />
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
+              <tfoot>
+                <tr className="border-t border-line bg-paper font-semibold">
+                  <td className="px-3 py-1.5 text-right" colSpan={3}>Custo total de insumos</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">{custoTotal || <span className="font-normal text-muted">—</span>}</td>
+                  {admin && <td />}
+                </tr>
+              </tfoot>
             </table>
           )}
         </div>

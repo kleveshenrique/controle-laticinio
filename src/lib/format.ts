@@ -34,6 +34,27 @@ export function parseMoney(input: string): number {
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
+/**
+ * Número pt-BR com até `casas` decimais: aceita "1.234,5678", "1234,5", "1234.5", "R$ 10". Vazio = null; inválido = NaN.
+ * Usado no custo unitário dos insumos (5 casas).
+ */
+export function parseDecimalBR(input: string, casas: number): number | null {
+  let s = String(input ?? "").replace(/[R$\s]/g, "");
+  if (!s) return null;
+  if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+  const n = Number(s);
+  const f = 10 ** casas;
+  return Number.isFinite(n) ? Math.round(n * f) / f : NaN;
+}
+
+/** Custo unitário para exibição: "R$ 2,35" ou "R$ 0,01255" (2 a 5 casas). */
+export const custoBR = (v: unknown) =>
+  new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL", minimumFractionDigits: 2, maximumFractionDigits: 5 }).format(Number(v ?? 0));
+
+/** Custo unitário para campo editável, sem separador de milhar: "1234,56789". */
+export const custoCampo = (v: unknown) =>
+  v == null ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 5, useGrouping: false });
+
 /** A forma de pagamento é Pix (ex.: "Pix", "PIX Bradesco")? Nesse caso a conta precisa da chave Pix. */
 export const ehPix = (formaPagamento: string | null | undefined) => /\bpix\b/i.test(formaPagamento ?? "");
 

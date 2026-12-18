@@ -440,6 +440,8 @@ model Product {
   kind      ProductKind
   /// Unidade de medida (kg, L, un...).
   unit      String      @default("UN")
+  /// Custo unitário do insumo (R$ por unidade). Sugerido ao lançar o insumo numa ordem de produção.
+  cost      Decimal?    @db.Decimal(14, 5)
   active    Boolean     @default(true)
   createdAt DateTime    @default(now())
 
@@ -485,10 +487,12 @@ model ProductionOrder {
 }
 
 model ProductionOrderItem {
-  id                String  @id @default(cuid())
+  id                String   @id @default(cuid())
   productionOrderId String
   inputId           String
-  quantity          Decimal @db.Decimal(14, 3)
+  quantity          Decimal  @db.Decimal(14, 3)
+  /// Custo unitário do insumo nesta ordem (vem do cadastro, pode ser alterado). Total = quantity × unitCost.
+  unitCost          Decimal? @db.Decimal(14, 5)
 
   productionOrder ProductionOrder @relation(fields: [productionOrderId], references: [id], onDelete: Cascade)
   input           Product         @relation(fields: [inputId], references: [id])
