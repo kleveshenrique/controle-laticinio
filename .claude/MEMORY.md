@@ -14,7 +14,7 @@ Sistema web interno de gestão de um **laticínio** (fabricação de queijos), c
 | **Ordens de compra / Cotações** | Solicitar compras (insumos, serviços), aprovar a necessidade, receber cotações de fornecedores e aprovar a melhor. |
 | **Contas a pagar** | Lançar, aprovar, enviar para pagamento e pagar contas, com parcelamento, anexos (pedido, NF, boletos, comprovante) e histórico completo. |
 | **Pagamentos / Caixa** | Baixa das contas em caixas (saldo e extrato), estorno de pagamento, entradas/saídas avulsas. |
-| **Produção** | Cadastro de produtos acabados (queijos) e insumos (leite, coalho, sal, fermento…), ordens de produção com consumo de insumos e resultado (kg de queijo e nº de peças). |
+| **Produção** | Cadastro de produtos acabados (queijos), insumos (leite, coalho, sal, fermento…) e produtos derivados (ex.: ricota), ordens de produção com consumo de insumos, derivados obtidos (abatem o custo e entram no estoque) e resultado (kg de queijo e nº de peças). |
 | **Cadastros** | Fornecedores (CNPJ/CPF com consulta automática à Receita e CEP), categorias (plano de contas gerencial), formas de pagamento, unidades de medida. |
 | **Usuários e acesso** | Permissões de ação + acesso por tela/aba + ações extras da produção. |
 
@@ -91,7 +91,7 @@ src/
 - `MovementType`: `ENTRADA`, `SAIDA`.
 - `AttachmentKind`: `PEDIDO`, `NOTA_FISCAL`, `BOLETO`, `COMPROVANTE`.
 - `PersonType`: `CNPJ`, `CPF`.
-- `ProductKind`: `ACABADO` (o que é produzido, ex.: queijo), `INSUMO` (consumido na produção).
+- `ProductKind`: `ACABADO` (o que é produzido, ex.: queijo), `INSUMO` (consumido na produção), `PRODUTO` (derivado obtido junto na produção de um acabado, ex.: ricota do soro; tem estoque).
 - `ProductionStatus`: `INICIADA`, `CONCLUIDA`.
 
 ### Modelos
@@ -115,10 +115,13 @@ src/
 | `QuoteAttachment` | Arquivos da proposta (S3). |
 | `PurchaseOrderRejection` | Histórico de rejeições da ordem (com cancelamento da rejeição). |
 | `PurchaseOrderNote` | Observações do histórico da ordem (ex.: estorno de cancelamento). |
-| `Product` | Produto acabado ou insumo: `name` único (MAIÚSCULAS), `kind`, `unit` (sigla de `Unit`), `cost` (Decimal 14,5, custo unitário do insumo em R$ por unidade, opcional), `active`. |
+| `Product` | Produto acabado, insumo ou produto derivado: `name` único (MAIÚSCULAS), `kind`, `unit` (sigla de `Unit`), `cost` (Decimal 14,5, opcional: custo unitário do insumo / valor unitário do derivado, em R$ por unidade), `stock` (Decimal 14,3, estoque atual na unidade do produto; queijo = kg — movimentado pelas ordens de produção), `stockPieces` (Int, estoque em peças do produto acabado), `active`. |
 | `ProductInput` | Insumos pré-configurados de um produto acabado (`@@unique[productId, inputId]`). |
+| `ProductDerivative` | Derivados (produtos `PRODUTO`) pré-configurados de um produto acabado (`@@unique[productId, derivativeId]`). |
 | `ProductionOrder` | Ordem de produção: `number` único (texto), produto, `date`, status, `notes`, `producedKg` (Decimal 14,3), `producedPieces`. |
 | `ProductionOrderItem` | Consumo de insumo na ordem (`quantity` Decimal 14,3; `unitCost` Decimal 14,5 = custo unitário gravado na ordem, total = quantity × unitCost). |
+| `ProductionOrderDerivative` | Derivado obtido na ordem (`productId`, `quantity` Decimal 14,3, `unitValue` Decimal 14,5 = valor abatido do custo; total = quantity × unitValue). |
+| `StockMovement` | Movimentação de estoque: `productId`, `type` (`MovementType` ENTRADA/SAIDA), `quantity`, `pieces` (Int?, peças do produto acabado), `description`, `productionOrderId` (SetNull se a ordem for excluída), `createdById`, `createdAt`. O saldo fica em `Product.stock`. |
 | `Unit` | Unidade de medida: `name` (ex.: QUILOGRAMA) e `symbol` (ex.: KG), ambos únicos. |
 
 ---
@@ -224,27 +227,37 @@ Helpers internos relevantes: `buscarCadastros`, `chavePix`, `lerPdfs`, `tipoDoAr
 Telas: `/producao` (ordens) e `/producao/produtos` (produtos e insumos). Acesso: tela `PRODUCAO` marcada no perfil (não depende de permissão de ação).
 
 ### Server actions — `src/app/producao-actions.ts`
-- `salvarProduto` — cria/edita produto (`ACABADO` ou `INSUMO`), nome em MAIÚSCULAS, unidade obrigatória e cadastrada; para insumos grava o **custo unitário** (`cost`, até 5 casas, vazio = sem custo; só altera se o campo vier no formulário); para acabados grava a lista de insumos pré-configurados.
-- `excluirProduto(id, mesmoAssim)` — exclui produto acabado ou insumo, **só ADMIN**; apaga a configuração de insumos (cascade; no insumo, some dos produtos acabados onde estava configurado). Com movimentação só exclui com `mesmoAssim`: **acabado → exclui também as ordens de produção dele**; **insumo → remove seus lançamentos das ordens** (muda o custo delas). Botão `ExcluirProduto` (confirmação; com movimentação mostra aviso em vermelho e o botão vira "Excluir mesmo assim"): ao lado de Salvar no produto acabado e ícone de lixeira na tabela de insumos de `/producao/produtos`.
+- `salvarProduto` — cria/edita produto (`ACABADO`, `INSUMO` ou `PRODUTO`), nome em MAIÚSCULAS, unidade obrigatória e cadastrada; para insumos grava o **custo unitário** e para produtos derivados o **valor unitário** (`cost`, até 5 casas, vazio = sem valor; só altera se o campo vier no formulário); para acabados grava a lista de insumos pré-configurados (`temInsumos` + `insumos`) e de **derivados** (`temDerivados` + `derivados`, só produtos `PRODUTO`, nunca o próprio).
+- `excluirProduto(id, mesmoAssim)` — exclui produto acabado, insumo ou produto derivado, **só ADMIN**; derivado com lançamentos em ordens → sai das ordens (muda o custo líquido) e o estoque/movimentações dele são apagados (cascade); acabado com ordens concluídas → estorna antes o estoque delas (`estornarEstoqueOrdem`); apaga a configuração de insumos (cascade; no insumo, some dos produtos acabados onde estava configurado). Com movimentação só exclui com `mesmoAssim`: **acabado → exclui também as ordens de produção dele**; **insumo → remove seus lançamentos das ordens** (muda o custo delas). Botão `ExcluirProduto` (confirmação; com movimentação mostra aviso em vermelho e o botão vira "Excluir mesmo assim"): ao lado de Salvar no produto acabado e ícone de lixeira na tabela de insumos de `/producao/produtos`.
 - `atualizarCustoInsumo(id, valor)` — edição inline do custo unitário do insumo (tabela de insumos em `/producao/produtos`); até 5 casas, vazio = sem custo; exige Alterar na rotina 13. Ordens já gravadas não mudam.
 - `adicionarInsumoProduto` / `removerInsumoProduto` — ajusta a configuração de insumos direto pela ordem de produção ("+ Insumos" / lixeira); ordens já gravadas não mudam.
+- `adicionarDerivadoProduto` / `removerDerivadoProduto` — idem para os derivados ("+ Derivados" / lixeira na ordem); exige Alterar na rotina 13; derivado precisa ser `PRODUTO` ativo e diferente do produto.
+- `atualizarCustoInsumo` também altera o **valor unitário do produto derivado** (tabela "Produtos derivados").
 - `criarUnidade(nome, sigla)` — cadastra unidade sem sair da página (sigla ≤ 10, únicos).
 - `criarOrdemProducao` — número (único), produto acabado, data, observações, quantidades por insumo (`qtd_<inputId>`, aceita `1.234,5`, até 3 casas; 0/vazio = não consumido) e custo unitário por insumo (`custo_<inputId>`, até 5 casas, vem preenchido com o custo do cadastro e pode ser alterado; gravado em `unitCost` — mudar o custo do cadastro depois não altera ordens já gravadas).
-- `atualizarOrdemProducao` — só ordens INICIADAS; substitui os itens.
+- Derivados na ordem (`criarOrdemProducao`/`atualizarOrdemProducao`): `dqtd_<productId>` (quantidade obtida, até 3 casas; 0/vazio = não lança) e `dval_<productId>` (valor unitário, até 5 casas, vem do `cost` do produto derivado; vazio = não abate). Aceita os derivados configurados no produto e, editando com o mesmo produto, os já lançados.
+- `atualizarOrdemProducao` — só ordens INICIADAS; substitui os itens e os derivados.
 - `atualizarQtdInsumoOrdem(itemId, valor)` — edição inline da quantidade de um insumo.
 - `atualizarCustoItemOrdem(itemId)` / `atualizarCustosOrdem(ordemId)` — **só ADMIN**: recalcula o `unitCost` de um insumo / de todos os insumos da ordem com o custo atual do cadastro (`Product.cost`); vale para ordens iniciadas e concluídas; insumos sem custo cadastrado não são alterados.
-- `concluirOrdemProducao` — exige **kg de queijo produzido** (> 0) e **nº de peças** (inteiro > 0) → CONCLUIDA.
-- `alterarStatusProducao` — só reabre (CONCLUIDA → INICIADA), exige `PRODUCAO_REABRIR` (ou ADMIN); **exclui kg e peças** (`producedKg`/`producedPieces` = null), que devem ser informados de novo ao concluir. Botão `ReabrirOrdemProducao` pede confirmação avisando isso (insumos e custos são mantidos).
-- `excluirOrdemProducao` — iniciada: qualquer usuário da tela; concluída: exige `PRODUCAO_EXCLUIR_CONCLUIDA` (ou ADMIN).
+- `concluirOrdemProducao` — exige **kg de queijo produzido** (> 0) e **nº de peças** (inteiro > 0) → CONCLUIDA; na mesma transação **movimenta o estoque** (`lancarEstoqueOrdem` → `movimentar`: atualiza `Product.stock` e grava `StockMovement`): **ENTRADA do produto acabado em kg e em peças** (`stock` += kg, `stockPieces` += peças; a movimentação guarda os dois), **SAIDA de cada insumo** consumido e **ENTRADA de cada derivado**. Só conclui se ainda estiver INICIADA (evita lançamento duplo).
+- `alterarStatusProducao` — só reabre (CONCLUIDA → INICIADA), exige `PRODUCAO_REABRIR` (ou ADMIN); **exclui kg e peças** (`producedKg`/`producedPieces` = null), que devem ser informados de novo ao concluir. Botão `ReabrirOrdemProducao` pede confirmação avisando isso (insumos e custos são mantidos). **Estorna** o estoque da ordem (`estornarEstoqueOrdem`: pelo saldo (quantidade e peças) das `StockMovement` da ordem, lança o movimento contrário por produto — ordens concluídas antes do controle de estoque não têm movimentações e não geram estorno); volta a movimentar ao concluir de novo.
+- `excluirOrdemProducao` — iniciada: qualquer usuário da tela; concluída: exige `PRODUCAO_EXCLUIR_CONCLUIDA` (ou ADMIN) e **estorna** o estoque da ordem (`estornarEstoqueOrdem`) antes de excluir.
+- Estoque pode ficar negativo (não há bloqueio; aparece em vermelho). Não há entrada de insumos por compra nem ajuste manual ainda — o saldo dos insumos só diminui pelas ordens.
 
 Tela `/producao`: abas Iniciadas/Concluídas (com contagem), filtro por data (`de`/`ate`) — **Concluídas abre por padrão no dia de hoje** (sem `de`/`ate` na URL), **Iniciadas abre sem datas**; as abas não carregam as datas; "Limpar" em Concluídas usa `?de=&ate=` (vazios = todas); o filtro (`FiltroDatasProducao`) atualiza a lista sozinho ao alterar as datas (sem botão Filtrar, espera de 400 ms, `router.replace`); a contagem da outra aba usa o padrão dela, sugere o próximo número de ordem, formulário de nova ordem (`?nova=`) e edição (`?editar=`).
 
 **Custo de insumos:**
 - Formulário da ordem: colunas Quantidade, Un., Custo unit. (R$), Total (qtd × custo, calculado ao digitar) e rodapé "Custo total de insumos". Na edição usa o custo gravado; ordens antigas sem custo sugerem o custo atual do cadastro.
-- Lista de ordens: etiquetas separadas **Produção** (kg · peças), **Insumos** (custo total) e, só nas **concluídas** com kg > 0 e custo, **Custo médio** (R$/kg, destacada); na aba **Concluídas**, cards de resumo no topo (respeitam o filtro de datas, sem o limite de 200 da lista): Produção total (kg, peças, nº de ordens), Insumos (custo total) e Custo médio/kg (Σ custo ÷ Σ kg das ordens com kg e custo); ao expandir, tabela com custo unitário, total por insumo e total geral. **ADMIN** vê o botão "Atualizar todos os custos" (cabeçalho dos insumos) e um botão ⟳ por insumo; custo diferente do cadastro fica em âmbar (tooltip com o custo atual) e os botões ficam destacados.
+- Lista de ordens: etiquetas separadas **Produção** (kg · peças), **Insumos** (custo total) e, só nas **concluídas** com kg > 0 e custo, **Custo médio** (R$/kg, destacada); na aba **Concluídas**, cards de resumo no topo (respeitam o filtro de datas, sem o limite de 200 da lista): Produção total (kg, peças, nº de ordens), Insumos (custo total) e Custo médio/kg (Σ custo ÷ Σ kg das ordens com kg e custo); ao expandir (só uma ordem aberta por vez: abrir uma fecha as outras), tabela com custo unitário, total por insumo e total geral. **ADMIN** vê o botão "Atualizar todos os custos" (cabeçalho dos insumos) e um botão ⟳ por insumo; custo diferente do cadastro fica em âmbar (tooltip com o custo atual) e os botões ficam destacados.
 - Cadastro do insumo (modal "+ Produto", tipo Insumo): campo "Custo unitário (R$ por <unidade>)".
 - `/producao/produtos`: cada produto acabado mostra **Custo médio por kg** = Σ custo de insumos ÷ Σ kg produzidos das ordens **concluídas** com kg > 0 e ao menos um insumo com custo (média ponderada pela produção).
-- `/producao/produtos`: abaixo dos produtos acabados, tabela **Insumos cadastrados** (nome, unidade, custo unitário; inativos riscados). Duplo clique no custo vira campo (Enter/sair salva, Esc cancela) — componente `TabelaInsumos`.
+**Derivados e estoque:**
+- Cadastro: modal "+ Produto" tem o tipo **Produto (derivado)** (`PRODUTO`), com campo "Valor unitário (R$ por <unidade>)".
+- `/producao/produtos`: no produto acabado, ao lado da busca de insumos, botão **+ Derivados** abre a busca de produtos derivados (`*` lista todos); a lista "Derivados deste produto" é gravada no Salvar (`InsumosProduto`). Abaixo dos insumos, tabela **Produtos derivados** (unidade, valor unitário editável por duplo clique, **estoque**; lixeira só ADMIN) — `TabelaInsumos` com `derivados`.
+- Formulário da ordem: botão **+ Derivados** ao lado de "+ Insumos" (adiciona à configuração do produto) e tabela de derivados (Quantidade obtida, Un., Valor unit., Total negativo, lixeira) com rodapé "Valor dos derivados" e **Custo líquido da produção** (insumos − derivados).
+- Lista de ordens: etiqueta **Derivados** (− valor total; tooltip com as quantidades); ao expandir, tabela "Derivados obtidos" (indica se já foram lançados no estoque) e custo líquido. **Custo médio/kg** (ordem, cards da aba Concluídas e `/producao/produtos`) passa a usar o **custo líquido** (insumos − derivados); o card Insumos mostra também derivados e líquido.
+- `/producao/produtos`: cada produto acabado mostra a etiqueta **Estoque: X kg · N peças** (vermelha se negativo).
+- `/producao/produtos`: abaixo dos produtos acabados, tabela **Insumos cadastrados** (nome, unidade, custo unitário, **estoque**; inativos riscados). Duplo clique no custo vira campo (Enter/sair salva, Esc cancela) — componente `TabelaInsumos`.
 
 ---
 
@@ -326,7 +339,7 @@ Regras:
 - **Anexos**: `Anexos`, `AnexosEditor`, `GerenciarAnexos`, `PdfPicker`.
 - **Pagamentos**: `PagarConta`, `EstornarPagamento`, `AdicionarObservacao`, `Observacoes`, `ObsRecolhivel`.
 - **Ordens de compra**: `AcoesOrdem`, `EditarExcluirOrdem`, `EstornarCancelamentoOrdem`, `ExcluirOrdemCancelada`, `NovaCotacao`, `IncluirCotacao`, `EditarCotacao`, `OrdensEmCotacao`, `SecoesAprovacaoOrdens`.
-- **Produção**: `NovaOrdemProducao`, `LinhaOrdemProducao`, `ConcluirOrdemProducao`, `ExcluirOrdemProducao`, `InsumosProduto`, `TabelaInsumos`, `FiltroDatasProducao`, `NovoProdutoModal`, `CampoUnidade`.
+- **Produção**: `NovaOrdemProducao` (insumos e derivados), `LinhaOrdemProducao`, `ConcluirOrdemProducao`, `ExcluirOrdemProducao`, `InsumosProduto`, `TabelaInsumos`, `FiltroDatasProducao`, `NovoProdutoModal`, `CampoUnidade`.
 - **Cadastros**: `FornecedorForm`, `CadastroRapido`, `CampoCategoria`.
 - **UI genérica**: `ConfirmarDialog`, `MotivoDialog`, `Toast`, `SubmitButton`, `CampoBusca`, `CampoBuscaForm`, `AreaBusca`, `ListaFiltrada`, `FiltroAutomatico`, `CheckAll`, `TextoResumido`, `CampoSenha`, `Icones`.
 - **Perfis**: `ArvoreDireitos` (árvore MENU × V/I/A/E; linha de menu e cabeçalho marcam em lote, estado parcial; I/A/E marcam V, desmarcar V limpa a linha; envia JSON em `direitos`), `ExcluirPerfil`.
@@ -348,7 +361,7 @@ Regras:
 
 ## 12. Pendências / próximos passos sugeridos
 - Aviso por e-mail aos aprovadores; exportação para Excel.
-- Produção: rendimento (litros de leite por kg de queijo), estoque de insumos e de produto acabado, lote/validade.
+- Produção: rendimento (litros de leite por kg de queijo), entrada de insumos no estoque (compras) e ajuste/inventário manual, saída de produto acabado (vendas), extrato de movimentações, lote/validade.
 
 ---
 
@@ -358,6 +371,10 @@ A cada alteração no projeto, atualizar: a seção afetada (modelo, actions, te
 ## 14. Histórico de alterações
 | Data | Alteração |
 |---|---|
+| 2026-12-18 | Lista de ordens de produção: abrir uma ordem fecha as outras (`LinhaOrdemProducao`, evento `producao:ordem-aberta`). |
+| 2026-12-18 | Queijo controlado em kg e em peças no estoque: `Product.stockPieces` e `StockMovement.pieces` (migration `20261218170000_estoque_pecas`); a conclusão lança kg e peças, o estorno desfaz os dois. |
+| 2026-12-18 | Estoque movimentado pela ordem de produção: ao concluir, entra o produto acabado (kg ou peças conforme a unidade), saem os insumos consumidos e entram os derivados; reabrir/excluir estorna pelo saldo das movimentações da ordem (`lancarEstoqueOrdem` / `estornarEstoqueOrdem`). Estoque exibido para acabados e insumos em `/producao/produtos`. |
+| 2026-12-18 | Derivados da produção e estoque: tipo de produto `PRODUTO` (Produto derivado) no cadastro; botão "+ Derivados" no produto acabado e na ordem; derivados abatem o custo (custo líquido/custo médio) e entram no estoque ao concluir a ordem (estorno ao reabrir/excluir). Migration `20261218160000_derivados_estoque` (`Product.stock`, `ProductDerivative`, `ProductionOrderDerivative`, `StockMovement`). |
 | 2026-12-18 | Excluir produto/insumo com movimentação: aviso e "Excluir mesmo assim" (acabado apaga as ordens dele; insumo sai das ordens). |
 | 2026-12-18 | Excluir produto acabado e insumo em `/producao/produtos` (`excluirProduto`, `ExcluirProduto`), só ADMIN e só sem uso em ordens de produção. |
 | 2026-12-18 | Reabrir ordem de produção: confirmação avisando que kg e peças serão excluídos, e a action passa a apagá-los (`ReabrirOrdemProducao`). |

@@ -90,6 +90,7 @@ model User {
   orderRejectionsCanceled PurchaseOrderRejection[] @relation("OrderRejectionCanceledBy")
   orderNotes              PurchaseOrderNote[]
   productionOrders        ProductionOrder[]
+  stockMovements          StockMovement[]
 }
 
 /// Perfil de acesso: árvore de rotinas do menu hambúrguer (src/lib/menu.ts) com os direitos Visualizar/Incluir/Alterar/Excluir.
@@ -426,6 +427,8 @@ enum ProductKind {
   ACABADO
   /// Insumo consumido na produção.
   INSUMO
+  /// Produto (derivado) obtido junto na produção de um produto acabado (ex.: ricota do soro). Tem estoque.
+  PRODUTO
 }
 
 enum ProductionStatus {
@@ -435,20 +438,41 @@ enum ProductionStatus {
 
 /// Produto acabado ou insumo. Produtos acabados têm uma lista de insumos pré-configurada.
 model Product {
-  id        String      @id @default(cuid())
-  name      String      @unique
-  kind      ProductKind
+  id          String      @id @default(cuid())
+  name        String      @unique
+  kind        ProductKind
   /// Unidade de medida (kg, L, un...).
-  unit      String      @default("UN")
-  /// Custo unitário do insumo (R$ por unidade). Sugerido ao lançar o insumo numa ordem de produção.
-  cost      Decimal?    @db.Decimal(14, 5)
-  active    Boolean     @default(true)
-  createdAt DateTime    @default(now())
+  unit        String      @default("UN")
+  /// Insumo: custo unitário (R$ por unidade), sugerido ao lançar o insumo numa ordem de produção.
+  /// Produto (derivado): valor unitário sugerido para abater do custo da produção.
+  cost        Decimal?    @db.Decimal(14, 5)
+  /// Estoque atual (na unidade do produto). Hoje recebe a entrada dos derivados das ordens de produção concluídas.
+  stock       Decimal     @default(0) @db.Decimal(14, 3)
+  /// Estoque em peças (produto acabado: queijo é controlado em kg e em peças).
+  stockPieces Int         @default(0)
+  active      Boolean     @default(true)
+  createdAt   DateTime    @default(now())
 
-  inputs           ProductInput[]        @relation("ProductInputs")
-  usedIn           ProductInput[]        @relation("InputUsedIn")
+  inputs           ProductInput[]              @relation("ProductInputs")
+  usedIn           ProductInput[]              @relation("InputUsedIn")
+  derivatives      ProductDerivative[]         @relation("ProductDerivatives")
+  derivedFrom      ProductDerivative[]         @relation("DerivativeOf")
   productionOrders ProductionOrder[]
   consumptions     ProductionOrderItem[]
+  derivedIn        ProductionOrderDerivative[]
+  stockMovements   StockMovement[]
+}
+
+/// Derivado pré-configurado de um produto acabado (produto do tipo PRODUTO obtido na mesma produção).
+model ProductDerivative {
+  id           String @id @default(cuid())
+  productId    String
+  derivativeId String
+
+  product    Product @relation("ProductDerivatives", fields: [productId], references: [id], onDelete: Cascade)
+  derivative Product @relation("DerivativeOf", fields: [derivativeId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, derivativeId])
 }
 
 /// Insumo pré-configurado de um produto acabado.
@@ -478,9 +502,11 @@ model ProductionOrder {
   createdById    String
   createdAt      DateTime         @default(now())
 
-  product   Product               @relation(fields: [productId], references: [id])
-  createdBy User                  @relation(fields: [createdById], references: [id])
-  items     ProductionOrderItem[]
+  product        Product                     @relation(fields: [productId], references: [id])
+  createdBy      User                        @relation(fields: [createdById], references: [id])
+  items          ProductionOrderItem[]
+  derivatives    ProductionOrderDerivative[]
+  stockMovements StockMovement[]
 
   @@index([date])
   @@index([status])
@@ -498,6 +524,43 @@ model ProductionOrderItem {
   input           Product         @relation(fields: [inputId], references: [id])
 
   @@index([productionOrderId])
+}
+
+/// Derivado obtido numa ordem de produção. Abate o custo da produção (quantity × unitValue)
+/// e entra no estoque do produto derivado quando a ordem é concluída.
+model ProductionOrderDerivative {
+  id                String   @id @default(cuid())
+  productionOrderId String
+  productId         String
+  quantity          Decimal  @db.Decimal(14, 3)
+  /// Valor unitário do derivado (R$ por unidade) abatido do custo da produção. Vazio = não abate.
+  unitValue         Decimal? @db.Decimal(14, 5)
+
+  productionOrder ProductionOrder @relation(fields: [productionOrderId], references: [id], onDelete: Cascade)
+  product         Product         @relation(fields: [productId], references: [id])
+
+  @@index([productionOrderId])
+}
+
+/// Movimentação de estoque de produto (entrada/saída); o saldo fica em Product.stock.
+model StockMovement {
+  id                String       @id @default(cuid())
+  productId         String
+  type              MovementType
+  quantity          Decimal      @db.Decimal(14, 3)
+  /// Peças movimentadas (produto acabado); nulo para insumos e derivados.
+  pieces            Int?
+  description       String
+  /// Ordem de produção que gerou a movimentação. Fica nulo se a ordem for excluída (o estorno é lançado antes).
+  productionOrderId String?
+  createdById       String
+  createdAt         DateTime     @default(now())
+
+  product         Product          @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productionOrder ProductionOrder? @relation(fields: [productionOrderId], references: [id], onDelete: SetNull)
+  createdBy       User             @relation(fields: [createdById], references: [id])
+
+  @@index([productId, createdAt])
 }
 
 /// Unidades de medida dos produtos. Product.unit guarda a sigla.

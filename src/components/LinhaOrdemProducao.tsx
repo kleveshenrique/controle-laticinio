@@ -23,6 +23,12 @@ export type InsumoOrdem = {
   difere: boolean;
 };
 
+/** Evento disparado ao abrir uma ordem (detail = id); as demais linhas se fecham. */
+const EVENTO_ORDEM_ABERTA = "producao:ordem-aberta";
+
+/** Derivado lançado na ordem (valores já formatados; valor/total vazio = sem valor). */
+export type DerivadoOrdem = { id: string; name: string; unit: string; qtd: string; valor: string; total: string };
+
 /**
  * Item da lista de ordens de produção. Clicar na linha mostra/esconde os insumos
  * (com as quantidades) logo abaixo. Cliques em botões, links e formulários não alternam.
@@ -35,7 +41,19 @@ export function LinhaOrdemProducao({
   custoTotal = "",
   editavel = false,
   admin = false,
+  derivados = [],
+  valorDerivados = "",
+  custoLiquido = "",
+  estoqueLancado = false,
 }: {
+  /** Derivados obtidos na ordem (abatem o custo; entram no estoque ao concluir). */
+  derivados?: DerivadoOrdem[];
+  /** Valor total dos derivados (R$ formatado); vazio = sem valor. */
+  valorDerivados?: string;
+  /** Custo líquido = insumos − derivados (R$ formatado); vazio = não mostra. */
+  custoLiquido?: string;
+  /** Ordem concluída: a quantidade dos derivados já entrou no estoque. */
+  estoqueLancado?: boolean;
   children: ReactNode;
   ordemId: string;
   /** ADMIN: mostra os botões de atualizar custo pelo cadastro (por insumo e da ordem toda). */
@@ -46,7 +64,18 @@ export function LinhaOrdemProducao({
   editavel?: boolean;
 }) {
   const [aberto, setAberto] = useState(false);
-  const alternar = () => setAberto((v) => !v);
+  // Só uma ordem aberta por vez: ao abrir, avisa as outras linhas (evento na window), que se fecham.
+  useEffect(() => {
+    const fechar = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== ordemId) setAberto(false);
+    };
+    window.addEventListener(EVENTO_ORDEM_ABERTA, fechar);
+    return () => window.removeEventListener(EVENTO_ORDEM_ABERTA, fechar);
+  }, [ordemId]);
+  const alternar = () => {
+    if (!aberto) window.dispatchEvent(new CustomEvent(EVENTO_ORDEM_ABERTA, { detail: ordemId }));
+    setAberto(!aberto);
+  };
   const router = useRouter();
   const [atualizando, iniciar] = useTransition();
   /** Recalcula o custo pelo cadastro: um insumo (itemId) ou todos da ordem. */
@@ -143,6 +172,52 @@ export function LinhaOrdemProducao({
                 </tr>
               </tfoot>
             </table>
+          )}
+          {derivados.length > 0 && (
+            <>
+              <div className="flex items-center justify-between gap-2 border-y border-line px-3 py-2">
+                <p className="text-xs font-semibold text-muted">Derivados obtidos</p>
+                <p className="text-xs text-muted">{estoqueLancado ? "Lançados no estoque" : "Entram no estoque ao concluir a ordem"}</p>
+              </div>
+              <table className="w-full text-sm">
+                <thead className="text-xs text-muted">
+                  <tr className="border-b border-line">
+                    <th className="px-3 py-1.5 text-left font-medium">Derivado</th>
+                    <th className="px-3 py-1.5 text-right font-medium">Quantidade</th>
+                    <th className="px-3 py-1.5 text-right font-medium">Valor unit.</th>
+                    <th className="px-3 py-1.5 text-right font-medium">Total</th>
+                    {admin && <th className="w-10 px-3 py-1.5" />}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {derivados.map((d) => (
+                    <tr key={d.id} className="transition-colors hover:bg-gray-100">
+                      <td className="px-3 py-1.5">{d.name}</td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">
+                        {d.qtd} <span className="text-xs text-muted">{d.unit}</span>
+                      </td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">{d.valor || <span className="text-muted">—</span>}</td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">{d.total ? <>− {d.total}</> : <span className="text-muted">—</span>}</td>
+                      {admin && <td />}
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-line bg-paper">
+                    <td className="px-3 py-1.5 text-right" colSpan={3}>Valor dos derivados (abate o custo)</td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">{valorDerivados ? <>− {valorDerivados}</> : <span className="text-muted">—</span>}</td>
+                    {admin && <td />}
+                  </tr>
+                  {custoLiquido && (
+                    <tr className="border-t border-line bg-paper font-semibold">
+                      <td className="px-3 py-1.5 text-right" colSpan={3}>Custo líquido da produção</td>
+                      <td className="px-3 py-1.5 text-right tabular-nums">{custoLiquido}</td>
+                      {admin && <td />}
+                    </tr>
+                  )}
+                </tfoot>
+              </table>
+            </>
           )}
         </div>
       )}

@@ -38,6 +38,9 @@ export function ReabrirOrdemProducao({ id, numero, produto, producao }: { id: st
           {producao && <> ({producao})</>}. Ao concluir de novo, será preciso informá-las outra vez.
         </p>
         <p className="mt-2 text-muted">Os insumos lançados e seus custos são mantidos.</p>
+        <p className="mt-2 text-muted">
+          O estoque movimentado na conclusão é estornado (sai o produto produzido e os derivados, voltam os insumos) e será lançado de novo ao concluir.
+        </p>
       </ConfirmarDialog>
     </>
   );

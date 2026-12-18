@@ -23,6 +23,11 @@ const custoItem = (i: { quantity: unknown; unitCost: unknown }) =>
   i.unitCost == null ? null : Math.round(Number(i.quantity) * Number(i.unitCost) * 100) / 100;
 /** Custo total de insumos da ordem. */
 const custoOrdem = (items: { quantity: unknown; unitCost: unknown }[]) => items.reduce((s, i) => s + (custoItem(i) ?? 0), 0);
+/** Valor de um derivado da ordem (qtd × valor unitário); null = sem valor. */
+const valorDerivado = (d: { quantity: unknown; unitValue: unknown }) =>
+  d.unitValue == null ? null : Math.round(Number(d.quantity) * Number(d.unitValue) * 100) / 100;
+/** Valor total dos derivados da ordem (abate o custo de insumos). */
+const valorDerivados = (ds: { quantity: unknown; unitValue: unknown }[]) => ds.reduce((s, d) => s + (valorDerivado(d) ?? 0), 0);
 
 type SP = { status?: string; editar?: string; nova?: string; de?: string; ate?: string; erro?: string; ok?: string };
 
@@ -63,12 +68,16 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
         product: true,
         createdBy: { select: { name: true } },
         items: { include: { input: { select: { id: true, name: true, unit: true, cost: true } } }, orderBy: { input: { name: "asc" } } },
+        derivatives: { include: { product: { select: { id: true, name: true, unit: true } } }, orderBy: { product: { name: "asc" } } },
       },
     }),
     prisma.product.findMany({
       where: { kind: "ACABADO", active: true },
       orderBy: { name: "asc" },
-      include: { inputs: { where: { input: { active: true } }, include: { input: true }, orderBy: { input: { name: "asc" } } } },
+      include: {
+        inputs: { where: { input: { active: true } }, include: { input: true }, orderBy: { input: { name: "asc" } } },
+        derivatives: { where: { derivative: { active: true } }, include: { derivative: true }, orderBy: { derivative: { name: "asc" } } },
+      },
     }),
     // Contagem das abas: a aba atual usa o filtro da tela; a outra, o padrão dela (Iniciadas sem datas, Concluídas hoje).
     prisma.productionOrder.count({ where: { status: "INICIADA", ...(status === "INICIADA" ? porData : {}) } }),
@@ -76,35 +85,48 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
     prisma.productionOrder.findFirst({ orderBy: { createdAt: "desc" }, select: { id: true, number: true } }),
     prisma.product.findMany({ where: { kind: "INSUMO", active: true }, orderBy: { name: "asc" }, select: { id: true, name: true, unit: true, cost: true } }),
   ]);
+  // Produtos derivados ativos (busca do "+ Derivados" no formulário da ordem).
+  const derivadosAtivos = await prisma.product.findMany({
+    where: { kind: "PRODUTO", active: true },
+    orderBy: { name: "asc" },
+    select: { id: true, name: true, unit: true, cost: true },
+  });
 
   /**
    * Resumo das concluídas (aba Concluídas, respeitando o filtro de datas, sem o limite de 200 da lista):
-   * produção total (kg e peças), custo total de insumos e custo médio por kg.
-   * Custo médio = Σ custo ÷ Σ kg só das ordens com kg > 0 e algum insumo com custo (mesma regra de /producao/produtos).
+   * produção total (kg e peças), custo total de insumos, valor dos derivados e custo médio por kg.
+   * Custo médio = Σ (custo de insumos − derivados) ÷ Σ kg só das ordens com kg > 0 e algum insumo com custo (mesma regra de /producao/produtos).
    */
   const resumo =
     status === "CONCLUIDA"
       ? (
           await prisma.productionOrder.findMany({
             where,
-            select: { producedKg: true, producedPieces: true, items: { select: { quantity: true, unitCost: true } } },
+            select: {
+              producedKg: true,
+              producedPieces: true,
+              items: { select: { quantity: true, unitCost: true } },
+              derivatives: { select: { quantity: true, unitValue: true } },
+            },
           })
         ).reduce(
           (r, o) => {
             const kg = Number(o.producedKg ?? 0);
             const custo = custoOrdem(o.items);
+            const deriv = valorDerivados(o.derivatives);
             const temCusto = o.items.some((i) => i.unitCost != null);
             r.ordens += 1;
             r.kg += kg;
             r.pecas += o.producedPieces ?? 0;
             r.custo += custo;
+            r.derivados += deriv;
             if (temCusto && kg > 0) {
-              r.custoBase += custo;
+              r.custoBase += custo - deriv;
               r.kgBase += kg;
             }
             return r;
           },
-          { ordens: 0, kg: 0, pecas: 0, custo: 0, custoBase: 0, kgBase: 0 },
+          { ordens: 0, kg: 0, pecas: 0, custo: 0, derivados: 0, custoBase: 0, kgBase: 0 },
         )
       : null;
 
@@ -112,7 +134,11 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
   const edicao = sp.editar
     ? await prisma.productionOrder.findFirst({
         where: { id: sp.editar, status: "INICIADA" },
-        include: { product: true, items: { include: { input: true }, orderBy: { input: { name: "asc" } } } },
+        include: {
+          product: true,
+          items: { include: { input: true }, orderBy: { input: { name: "asc" } } },
+          derivatives: { include: { product: true }, orderBy: { product: { name: "asc" } } },
+        },
       })
     : null;
 
@@ -169,6 +195,7 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
           sugestaoNumero={sugestao}
           fecharHref={linkProducao()}
           insumos={insumosAtivos.map((i) => ({ id: i.id, name: i.name, unit: i.unit, custo: custoCampo(i.cost) }))}
+          derivados={derivadosAtivos.map((d) => ({ id: d.id, name: d.name, unit: d.unit, custo: custoCampo(d.cost) }))}
           ordem={
             edicao ? {
               id: edicao.id,
@@ -186,12 +213,20 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
                 // Custo gravado na ordem; ordens antigas (sem custo) sugerem o custo atual do cadastro.
                 custo: custoCampo(i.unitCost ?? i.input.cost),
               })),
+              derivados: edicao.derivatives.map((d) => ({
+                id: d.product.id,
+                name: d.product.name,
+                unit: d.product.unit,
+                qtd: qtdCampo(d.quantity),
+                custo: custoCampo(d.unitValue),
+              })),
             } : undefined
           }
           produtos={produtos.map((p) => ({
             id: p.id,
             name: p.name,
             insumos: p.inputs.map((i) => ({ id: i.input.id, name: i.input.name, unit: i.input.unit, custo: custoCampo(i.input.cost) })),
+            derivados: p.derivatives.map((d) => ({ id: d.derivative.id, name: d.derivative.name, unit: d.derivative.unit, custo: custoCampo(d.derivative.cost) })),
           }))}
         />
       )}
@@ -208,14 +243,17 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
           <div className="card p-4">
             <p className="text-xs font-medium text-muted">Insumos</p>
             <p className="mt-1 text-xl font-semibold tabular-nums">{brl(resumo.custo)}</p>
-            <p className="text-xs text-muted">custo total de insumos</p>
+            <p className="text-xs text-muted">
+              custo total de insumos
+              {resumo.derivados > 0 && <> · derivados − {brl(resumo.derivados)} · líquido {brl(resumo.custo - resumo.derivados)}</>}
+            </p>
           </div>
           <div className="card border-brand-600/30 bg-brand-50 p-4">
             <p className="text-xs font-medium text-brand-700">Custo médio</p>
             <p className="mt-1 text-xl font-semibold tabular-nums text-brand-700">
               {resumo.kgBase > 0 ? <>{brl(resumo.custoBase / resumo.kgBase)}/kg</> : "—"}
             </p>
-            <p className="text-xs text-muted" title="Só ordens com kg produzido e insumos com custo">
+            <p className="text-xs text-muted" title="Só ordens com kg produzido e insumos com custo; custo líquido (insumos − derivados)">
               {resumo.kgBase > 0 ? <>{brl(resumo.custoBase)} ÷ {qtdBR(resumo.kgBase)} kg</> : "sem ordens com custo de insumos"}
             </p>
           </div>
@@ -231,7 +269,10 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
               const st = STATUS_PRODUCAO[o.status];
               // Custo de cada insumo = quantidade × custo unitário gravado na ordem.
               const totalItem = custoItem;
-              const custoTotal = custoOrdem(o.items);
+              const custoInsumos = custoOrdem(o.items);
+              const derivTotal = valorDerivados(o.derivatives);
+              // Custo da produção = insumos − valor dos derivados.
+              const custoTotal = custoInsumos - derivTotal;
               const temCusto = o.items.some((i) => i.unitCost != null);
               return (
                 <LinhaOrdemProducao
@@ -253,7 +294,21 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
                       difere: i.input.cost != null && (i.unitCost == null || !i.unitCost.equals(i.input.cost)),
                     };
                   })}
-                  custoTotal={temCusto ? brl(custoTotal) : ""}
+                  custoTotal={temCusto ? brl(custoInsumos) : ""}
+                  derivados={o.derivatives.map((d) => {
+                    const t = valorDerivado(d);
+                    return {
+                      id: d.id,
+                      name: d.product.name,
+                      unit: d.product.unit,
+                      qtd: qtdBR(d.quantity),
+                      valor: d.unitValue == null ? "" : custoBR(d.unitValue),
+                      total: t == null ? "" : brl(t),
+                    };
+                  })}
+                  valorDerivados={derivTotal > 0 ? brl(derivTotal) : ""}
+                  custoLiquido={temCusto && derivTotal > 0 ? brl(custoTotal) : ""}
+                  estoqueLancado={o.status === "CONCLUIDA"}
                 >
                   <div className="flex flex-wrap items-center gap-3">
                     <strong className="text-sm">Nº {o.number}</strong>
@@ -271,13 +326,21 @@ export default async function Producao({ searchParams: sp }: { searchParams: SP 
                     )}
                     {temCusto && (
                       <span className="rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium" title="Custo total de insumos da ordem">
-                        <span className="text-muted">Insumos:</span> {brl(custoTotal)}
+                        <span className="text-muted">Insumos:</span> {brl(custoInsumos)}
+                      </span>
+                    )}
+                    {o.derivatives.length > 0 && (
+                      <span
+                        className="rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium"
+                        title={o.derivatives.map((d) => `${d.product.name}: ${qtdBR(d.quantity)} ${d.product.unit}`).join(" · ")}
+                      >
+                        <span className="text-muted">Derivados:</span> {derivTotal > 0 ? <>− {brl(derivTotal)}</> : `${o.derivatives.length} item(ns)`}
                       </span>
                     )}
                     {o.status === "CONCLUIDA" && temCusto && o.producedKg != null && Number(o.producedKg) > 0 && (
                       <span
                         className="rounded-full border border-brand-600/30 bg-brand-50 px-2.5 py-0.5 text-xs font-medium text-brand-700"
-                        title={`Custo de insumos ÷ kg produzido: ${brl(custoTotal)} / ${qtdBR(o.producedKg)} kg`}
+                        title={`Custo de insumos − derivados ÷ kg produzido: ${brl(custoTotal)} / ${qtdBR(o.producedKg)} kg`}
                       >
                         <span className="opacity-75">Custo médio:</span> {brl(custoTotal / Number(o.producedKg))}/kg
                       </span>

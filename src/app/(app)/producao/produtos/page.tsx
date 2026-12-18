@@ -22,32 +22,43 @@ export default async function ProdutosProducao() {
   const admin = user.permissions.includes("ADMIN");
 
   const [produtos, unidadesDb, concluidas] = await Promise.all([
-    prisma.product.findMany({ orderBy: { name: "asc" }, include: { inputs: true, _count: { select: { productionOrders: true, consumptions: true, usedIn: true } } } }),
+    prisma.product.findMany({ orderBy: { name: "asc" }, include: { inputs: true, derivatives: true, _count: { select: { productionOrders: true, consumptions: true, usedIn: true, derivedIn: true, derivedFrom: true } } } }),
     prisma.unit.findMany({ orderBy: { name: "asc" } }),
     // Ordens concluídas com produção informada: base do custo médio dos produtos acabados.
     prisma.productionOrder.findMany({
       where: { status: "CONCLUIDA", producedKg: { gt: 0 } },
-      select: { productId: true, producedKg: true, items: { select: { quantity: true, unitCost: true } } },
+      select: {
+        productId: true,
+        producedKg: true,
+        items: { select: { quantity: true, unitCost: true } },
+        derivatives: { select: { quantity: true, unitValue: true } },
+      },
     }),
   ]);
 
   /**
-   * Custo médio por kg do produto acabado = soma do custo de insumos ÷ soma dos kg produzidos
+   * Custo médio por kg do produto acabado = soma do custo líquido (insumos − valor dos derivados) ÷ soma dos kg produzidos
    * das ordens concluídas. Só entram ordens com pelo menos um insumo com custo.
    */
   const custoMedio = new Map<string, { custo: number; kg: number; ordens: number }>();
   for (const o of concluidas) {
     if (!o.items.some((i) => i.unitCost != null)) continue;
-    const custo = o.items.reduce((s, i) => s + (i.unitCost == null ? 0 : Math.round(Number(i.quantity) * Number(i.unitCost) * 100) / 100), 0);
+    const custo =
+      o.items.reduce((s, i) => s + (i.unitCost == null ? 0 : Math.round(Number(i.quantity) * Number(i.unitCost) * 100) / 100), 0) -
+      o.derivatives.reduce((s, d) => s + (d.unitValue == null ? 0 : Math.round(Number(d.quantity) * Number(d.unitValue) * 100) / 100), 0);
     const m = custoMedio.get(o.productId) ?? { custo: 0, kg: 0, ordens: 0 };
     m.custo += custo;
     m.kg += Number(o.producedKg);
     m.ordens += 1;
     custoMedio.set(o.productId, m);
   }
+  /** Estoque para exibição: "1.234,5". */
+  const estoqueBR = (v: unknown) => Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 3 });
   const unidades = unidadesDb.map((u) => ({ id: u.id, name: u.name, symbol: u.symbol }));
   const insumos = produtos.filter((p) => p.kind === "INSUMO");
   const acabados = produtos.filter((p) => p.kind === "ACABADO");
+  // Produtos do tipo PRODUTO: podem ser adicionados como derivados de um produto acabado.
+  const derivados = produtos.filter((p) => p.kind === "PRODUTO");
 
   const campos = (p?: (typeof produtos)[number]) => (
     <>
@@ -84,13 +95,22 @@ export default async function ProdutosProducao() {
                 {m && (
                   <span
                     className="rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium"
-                    title={`Custo de insumos ÷ produção informada em ${m.ordens} ordem(ns) concluída(s): ${brl(m.custo)} / ${m.kg.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} kg`}
+                    title={`Custo de insumos − derivados ÷ produção informada em ${m.ordens} ordem(ns) concluída(s): ${brl(m.custo)} / ${m.kg.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} kg`}
                   >
                     Custo médio: {brl(m.custo / m.kg)}/kg
                     <span className="text-muted"> ({m.ordens} {m.ordens === 1 ? "ordem" : "ordens"})</span>
                   </span>
                 )}
-                <span className="ml-auto text-xs text-muted">{p.inputs.length} insumo(s)</span>
+                <span
+                  className={`rounded-full border border-line bg-white px-2.5 py-0.5 text-xs font-medium ${Number(p.stock) < 0 || p.stockPieces < 0 ? "text-red-700" : ""}`}
+                  title="Entra ao concluir as ordens de produção (kg produzidos e nº de peças)"
+                >
+                  <span className="text-muted">Estoque:</span> {estoqueBR(p.stock)} kg · {p.stockPieces.toLocaleString("pt-BR")}{" "}
+                  {Math.abs(p.stockPieces) === 1 ? "peça" : "peças"}
+                </span>
+                <span className="ml-auto text-xs text-muted">
+                  {p.inputs.length} insumo(s){p.derivatives.length > 0 && <> · {p.derivatives.length} derivado(s)</>}
+                </span>
               </summary>
               <form action={salvarProduto} className="space-y-3 border-t border-line p-3">
                 <input type="hidden" name="kind" value="ACABADO" />
@@ -104,14 +124,12 @@ export default async function ProdutosProducao() {
                 </div>
                 <div>
                   <div className="label">Insumos deste produto</div>
-                  {insumos.length === 0 ? (
-                    <p className="text-xs text-muted">Cadastre insumos para adicioná-los aqui.</p>
-                  ) : (
-                    <InsumosProduto
-                      todos={insumos.map((i) => ({ id: i.id, name: i.name, unit: i.unit, active: i.active }))}
-                      iniciais={p.inputs.map((i) => i.inputId)}
-                    />
-                  )}
+                  <InsumosProduto
+                    todos={insumos.map((i) => ({ id: i.id, name: i.name, unit: i.unit, active: i.active }))}
+                    iniciais={p.inputs.map((i) => i.inputId)}
+                    derivados={derivados.map((d) => ({ id: d.id, name: d.name, unit: d.unit, active: d.active }))}
+                    derivadosIniciais={p.derivatives.map((d) => d.derivativeId)}
+                  />
                 </div>
               </form>
             </details>
@@ -134,6 +152,28 @@ export default async function ProdutosProducao() {
             custoCampo: custoCampo(i.cost),
             usos: i._count.consumptions,
             produtos: i._count.usedIn,
+            estoque: estoqueBR(i.stock),
+          }))}
+        />
+      </section>
+
+      {/* Produtos derivados (tipo PRODUTO): valor unitário abatido da produção (duplo clique altera) e estoque atual. */}
+      <section className="space-y-2">
+        <h2 className="text-sm font-semibold">Produtos derivados ({derivados.length})</h2>
+        <TabelaInsumos
+          derivados
+          editavel={podeAlterar}
+          admin={admin}
+          insumos={derivados.map((d) => ({
+            id: d.id,
+            name: d.name,
+            unit: d.unit,
+            active: d.active,
+            custo: d.cost == null ? "" : custoBR(d.cost),
+            custoCampo: custoCampo(d.cost),
+            usos: d._count.derivedIn,
+            produtos: d._count.derivedFrom,
+            estoque: estoqueBR(d.stock),
           }))}
         />
       </section>

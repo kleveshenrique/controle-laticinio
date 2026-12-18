@@ -61,12 +61,16 @@ export async function salvarProduto(fd: FormData) {
     // Nomes de produtos acabados e insumos sempre em maiúsculas, para padronizar.
     const name = String(fd.get("name") ?? "").trim().replace(/\s+/g, " ").toLocaleUpperCase("pt-BR");
     const unit = String(fd.get("unit") ?? "").trim().toLocaleUpperCase("pt-BR");
-    const kind = fd.get("kind") === "INSUMO" ? ("INSUMO" as const) : ("ACABADO" as const);
+    const tipo = String(fd.get("kind") ?? "");
+    const kind: "ACABADO" | "INSUMO" | "PRODUTO" = tipo === "INSUMO" || tipo === "PRODUTO" ? tipo : "ACABADO";
     const active = fd.get("active") === "on";
     const insumos = [...new Set(fd.getAll("insumos").map(String))];
-    // Custo unitário (R$ por unidade, até 5 casas): só para insumo e só quando o campo vem no formulário.
-    const custo = kind === "INSUMO" && fd.has("cost") ? parseDecimalBR(String(fd.get("cost")), 5) : undefined;
-    if (custo !== undefined && custo !== null && (Number.isNaN(custo) || custo < 0)) throw new UserError("Custo do insumo inválido.");
+    const derivados = [...new Set(fd.getAll("derivados").map(String))].filter((d) => d !== id);
+    // Custo unitário (R$ por unidade, até 5 casas): insumo = custo; produto (derivado) = valor abatido da produção.
+    // Só quando o campo vem no formulário.
+    const custo = kind !== "ACABADO" && fd.has("cost") ? parseDecimalBR(String(fd.get("cost")), 5) : undefined;
+    if (custo !== undefined && custo !== null && (Number.isNaN(custo) || custo < 0))
+      throw new UserError(kind === "INSUMO" ? "Custo do insumo inválido." : "Valor unitário do produto inválido.");
     if (name.length < 2) throw new UserError("Informe o nome do produto.");
     if (!unit) throw new UserError("Selecione a unidade.");
     if (!(await prisma.unit.findUnique({ where: { symbol: unit } }))) throw new UserError(`Unidade ${unit} não cadastrada.`);
@@ -82,6 +86,14 @@ export async function salvarProduto(fd: FormData) {
             await tx.productInput.createMany({ data: validos.map((v) => ({ productId: p.id, inputId: v.id })) });
           }
         }
+        // Derivados pré-configurados (produtos do tipo PRODUTO): só para produto acabado.
+        if (p.kind === "ACABADO" && fd.has("temDerivados")) {
+          await tx.productDerivative.deleteMany({ where: { productId: p.id } });
+          if (derivados.length) {
+            const validos = await tx.product.findMany({ where: { id: { in: derivados }, kind: "PRODUTO" }, select: { id: true } });
+            await tx.productDerivative.createMany({ data: validos.map((v) => ({ productId: p.id, derivativeId: v.id })) });
+          }
+        }
       });
     } catch (e) {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") throw new UserError(`Já existe um produto chamado “${name}”.`);
@@ -92,9 +104,10 @@ export async function salvarProduto(fd: FormData) {
 }
 
 /**
- * Exclui um produto acabado ou insumo — **só ADMIN**. A configuração de insumos dos produtos acabados é apagada junto (cascade).
+ * Exclui um produto acabado, insumo ou produto (derivado) — **só ADMIN**. A configuração de insumos dos produtos acabados é apagada junto (cascade).
  * Com movimentação (acabado: ordens do produto; insumo: lançamentos em ordens) só exclui com `mesmoAssim` (confirmado na tela):
- * acabado → as ordens de produção dele são excluídas também; insumo → os lançamentos dele saem das ordens.
+ * acabado → as ordens de produção dele são excluídas também (com estorno do estoque dos derivados das concluídas);
+ * insumo → os lançamentos dele saem das ordens; produto (derivado) → sai das ordens (o estoque e as movimentações dele são apagados junto).
  */
 export async function excluirProduto(id: string, mesmoAssim = false): Promise<{ ok: true; msg: string } | { ok: false; erro: string }> {
   try {
@@ -102,27 +115,33 @@ export async function excluirProduto(id: string, mesmoAssim = false): Promise<{ 
     if (!user.permissions.includes("ADMIN")) throw new UserError("Só administradores podem excluir produtos e insumos.");
     const p = await prisma.product.findUnique({
       where: { id },
-      include: { _count: { select: { productionOrders: true, consumptions: true } } },
+      include: { _count: { select: { productionOrders: true, consumptions: true, derivedIn: true } } },
     });
     if (!p) throw new UserError("Produto não encontrado.");
-    const insumo = p.kind === "INSUMO";
-    const n = insumo ? p._count.consumptions : p._count.productionOrders;
+    // "insumo" = lançado como linha nas ordens (insumo ou produto derivado); acabado = dono das ordens.
+    const insumo = p.kind !== "ACABADO";
+    const n = p.kind === "INSUMO" ? p._count.consumptions : p.kind === "PRODUTO" ? p._count.derivedIn : p._count.productionOrders;
     if (n > 0 && !mesmoAssim)
       throw new UserError(
         insumo
           ? `${p.name} foi usado em ${n} ${n === 1 ? "ordem" : "ordens"} de produção. Confirme a exclusão mesmo assim.`
           : `${p.name} tem ${n} ${n === 1 ? "ordem" : "ordens"} de produção. Confirme a exclusão mesmo assim.`,
       );
-    await prisma.$transaction([
-      // Movimentação: insumo sai das ordens; produto acabado leva junto as ordens (itens caem em cascade).
-      insumo
-        ? prisma.productionOrderItem.deleteMany({ where: { inputId: id } })
-        : prisma.productionOrder.deleteMany({ where: { productId: id } }),
-      prisma.product.delete({ where: { id } }),
-    ]);
+    await prisma.$transaction(async (tx) => {
+      // Movimentação: insumo / derivado sai das ordens; produto acabado leva junto as ordens (itens caem em cascade).
+      if (p.kind === "INSUMO") await tx.productionOrderItem.deleteMany({ where: { inputId: id } });
+      else if (p.kind === "PRODUTO") await tx.productionOrderDerivative.deleteMany({ where: { productId: id } });
+      else {
+        // Ordens concluídas já movimentaram o estoque (produção, insumos e derivados): estorna antes de excluir.
+        const concluidas = await tx.productionOrder.findMany({ where: { productId: id, status: "CONCLUIDA" }, select: { id: true, number: true } });
+        for (const o of concluidas) await estornarEstoqueOrdem(tx, o, user.id, `Estorno: ordem de produção nº ${o.number} excluída com o produto ${p.name}`);
+        await tx.productionOrder.deleteMany({ where: { productId: id } });
+      }
+      await tx.product.delete({ where: { id } });
+    });
     revalidatePath("/producao", "layout");
     const extra = n === 0 ? "" : insumo ? ` Removido de ${n} ${n === 1 ? "ordem" : "ordens"} de produção.` : ` ${n} ${n === 1 ? "ordem excluída" : "ordens excluídas"} junto.`;
-    return { ok: true, msg: `${insumo ? "Insumo" : "Produto"} ${p.name} excluído.${extra}` };
+    return { ok: true, msg: `${p.kind === "INSUMO" ? "Insumo" : "Produto"} ${p.name} excluído.${extra}` };
   } catch (e) {
     if (e instanceof UserError) return { ok: false, erro: e.message };
     throw e;
@@ -165,6 +184,43 @@ export async function removerInsumoProduto(productId: string, inputId: string): 
   }
 }
 
+/** Adiciona um produto (derivado) à configuração de um produto acabado (botão "+ Derivados" da ordem de produção). */
+export async function adicionarDerivadoProduto(productId: string, derivativeId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
+  try {
+    checarRotina(await usuarioProducao(), "13", "alterar");
+    if (productId === derivativeId) throw new UserError("O produto não pode ser derivado dele mesmo.");
+    const [produto, derivado] = await Promise.all([
+      prisma.product.findFirst({ where: { id: productId, kind: "ACABADO" } }),
+      prisma.product.findFirst({ where: { id: derivativeId, kind: "PRODUTO", active: true } }),
+    ]);
+    if (!produto) throw new UserError("Produto acabado não encontrado.");
+    if (!derivado) throw new UserError("Produto derivado não encontrado ou inativo.");
+    await prisma.productDerivative.upsert({
+      where: { productId_derivativeId: { productId, derivativeId } },
+      create: { productId, derivativeId },
+      update: {},
+    });
+    revalidatePath("/producao", "layout");
+    return { ok: true };
+  } catch (e) {
+    if (e instanceof UserError) return { ok: false, erro: e.message };
+    throw e;
+  }
+}
+
+/** Remove um derivado da configuração de um produto acabado (lixeira na ordem de produção). Ordens já gravadas não mudam. */
+export async function removerDerivadoProduto(productId: string, derivativeId: string): Promise<{ ok: true } | { ok: false; erro: string }> {
+  try {
+    checarRotina(await usuarioProducao(), "13", "alterar");
+    await prisma.productDerivative.deleteMany({ where: { productId, derivativeId } });
+    revalidatePath("/producao", "layout");
+    return { ok: true };
+  } catch (e) {
+    if (e instanceof UserError) return { ok: false, erro: e.message };
+    throw e;
+  }
+}
+
 /**
  * Altera o custo unitário de um insumo (edição direto na tabela de insumos de /producao/produtos).
  * Vazio = sem custo. Ordens já gravadas mantêm o custo da época.
@@ -177,8 +233,9 @@ export async function atualizarCustoInsumo(
     checarRotina(await usuarioProducao(), "13", "alterar");
     const c = parseDecimalBR(String(valor ?? ""), 5);
     if (c !== null && (Number.isNaN(c) || c < 0)) throw new UserError("Informe um custo válido (até 5 casas decimais).");
-    const insumo = await prisma.product.findFirst({ where: { id, kind: "INSUMO" } });
-    if (!insumo) throw new UserError("Insumo não encontrado.");
+    // Insumo (custo) ou produto derivado (valor unitário abatido da produção).
+    const insumo = await prisma.product.findFirst({ where: { id, kind: { in: ["INSUMO", "PRODUTO"] } } });
+    if (!insumo) throw new UserError("Produto não encontrado.");
     await prisma.product.update({ where: { id }, data: { cost: c } });
     revalidatePath("/producao", "layout");
     return { ok: true, custo: c === null ? "" : custoBR(c), custoCampo: custoCampo(c) };
@@ -212,6 +269,104 @@ export async function criarUnidade(nome: string, sigla: string): Promise<Resulta
   }
 }
 
+/* ---------- estoque ---------- */
+
+/**
+ * Grava uma movimentação de estoque e atualiza o saldo: `Product.stock` (quantidade na unidade do produto; queijo = kg)
+ * e, quando informado, `Product.stockPieces` (nº de peças do produto acabado).
+ */
+async function movimentar(
+  tx: Prisma.TransactionClient,
+  d: {
+    productId: string;
+    tipo: "ENTRADA" | "SAIDA";
+    quantidade: Prisma.Decimal | number;
+    pecas?: number | null;
+    descricao: string;
+    ordemId: string;
+    userId: string;
+  },
+) {
+  const entrada = d.tipo === "ENTRADA";
+  const pecas = d.pecas || null;
+  await tx.product.update({
+    where: { id: d.productId },
+    data: {
+      stock: entrada ? { increment: d.quantidade } : { decrement: d.quantidade },
+      ...(pecas ? { stockPieces: entrada ? { increment: pecas } : { decrement: pecas } } : {}),
+    },
+  });
+  await tx.stockMovement.create({
+    data: {
+      productId: d.productId,
+      type: d.tipo,
+      quantity: d.quantidade,
+      pieces: pecas,
+      description: d.descricao,
+      productionOrderId: d.ordemId,
+      createdById: d.userId,
+    },
+  });
+}
+
+/**
+ * Movimenta o estoque ao concluir uma ordem: ENTRADA do produto acabado (kg produzidos **e** nº de peças),
+ * SAIDA dos insumos consumidos e ENTRADA dos derivados obtidos.
+ */
+async function lancarEstoqueOrdem(
+  tx: Prisma.TransactionClient,
+  ordem: { id: string; number: string; productId: string },
+  kg: number,
+  pecas: number,
+  userId: string,
+) {
+  const base = { ordemId: ordem.id, userId };
+  const [itens, derivados] = await Promise.all([
+    tx.productionOrderItem.findMany({ where: { productionOrderId: ordem.id } }),
+    tx.productionOrderDerivative.findMany({ where: { productionOrderId: ordem.id } }),
+  ]);
+  await movimentar(tx, { ...base, productId: ordem.productId, tipo: "ENTRADA", quantidade: kg, pecas, descricao: `Produção da ordem nº ${ordem.number}` });
+  for (const i of itens)
+    await movimentar(tx, { ...base, productId: i.inputId, tipo: "SAIDA", quantidade: i.quantity, descricao: `Consumo na ordem de produção nº ${ordem.number}` });
+  for (const d of derivados)
+    await movimentar(tx, { ...base, productId: d.productId, tipo: "ENTRADA", quantidade: d.quantity, descricao: `Derivado da ordem de produção nº ${ordem.number}` });
+}
+
+/**
+ * Estorna o estoque de uma ordem (ao reabrir ou excluir a concluída): pelo saldo (quantidade e peças) das movimentações
+ * já gravadas para a ordem, lança o movimento contrário por produto. Ordens concluídas antes do controle de estoque
+ * não têm movimentações → nada a estornar. Devolve quantos produtos foram estornados.
+ */
+async function estornarEstoqueOrdem(tx: Prisma.TransactionClient, ordem: { id: string }, userId: string, descricao: string) {
+  const movs = await tx.stockMovement.findMany({
+    where: { productionOrderId: ordem.id },
+    select: { productId: true, type: true, quantity: true, pieces: true },
+  });
+  const saldo = new Map<string, { q: Prisma.Decimal; pecas: number }>();
+  for (const m of movs) {
+    const atual = saldo.get(m.productId) ?? { q: new Prisma.Decimal(0), pecas: 0 };
+    const sinal = m.type === "ENTRADA" ? 1 : -1;
+    saldo.set(m.productId, { q: sinal > 0 ? atual.q.plus(m.quantity) : atual.q.minus(m.quantity), pecas: atual.pecas + sinal * (m.pieces ?? 0) });
+  }
+  let n = 0;
+  for (const [productId, { q, pecas }] of saldo) {
+    if (q.isZero() && pecas === 0) continue;
+    // Entradas e saídas de uma ordem andam juntas (kg e peças no mesmo sentido): o sinal define o estorno.
+    const positivo = q.isZero() ? pecas > 0 : q.isPositive();
+    await movimentar(tx, {
+      productId,
+      tipo: positivo ? "SAIDA" : "ENTRADA",
+      quantidade: q.abs(),
+      pecas: Math.abs(pecas),
+      descricao,
+      ordemId: ordem.id,
+      userId,
+    });
+    n++;
+  }
+  return n;
+}
+
 /* ---------- ordens de produção ---------- */
 
 /**
@@ -227,7 +382,7 @@ async function lerOrdem(fd: FormData, ordemId?: string, produtoAnterior?: string
   if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) throw new UserError("Informe a data da produção.");
   const produto = await prisma.product.findFirst({
     where: { id: productId, kind: "ACABADO" },
-    include: { inputs: { include: { input: true } } },
+    include: { inputs: { include: { input: true } }, derivatives: { include: { derivative: true } } },
   });
   if (!produto) throw new UserError("Selecione o produto acabado.");
 
@@ -247,7 +402,24 @@ async function lerOrdem(fd: FormData, ordemId?: string, produtoAnterior?: string
     if (c !== null && (Number.isNaN(c) || c < 0)) throw new UserError(`Custo inválido para ${nome}.`);
     if (q > 0) items.push({ inputId, quantity: q, unitCost: c });
   }
-  return { number, productId: produto.id, date: new Date(data + "T00:00:00.000Z"), notes, items };
+
+  // Derivados: os configurados no produto e, editando com o mesmo produto, os já lançados na ordem.
+  const derivadosOk = new Map(produto.derivatives.map((d) => [d.derivativeId, d.derivative.name]));
+  if (ordemId && produtoAnterior === productId) {
+    const lancados = await prisma.productionOrderDerivative.findMany({ where: { productionOrderId: ordemId }, include: { product: true } });
+    for (const l of lancados) if (!derivadosOk.has(l.productId)) derivadosOk.set(l.productId, l.product.name);
+  }
+  const derivatives: { productId: string; quantity: number; unitValue: number | null }[] = [];
+  for (const [derivId, nome] of derivadosOk) {
+    const q = parseQtd(String(fd.get(`dqtd_${derivId}`) ?? ""));
+    if (q === null) continue;
+    if (Number.isNaN(q) || q < 0) throw new UserError(`Quantidade inválida para o derivado ${nome}.`);
+    // Valor unitário do derivado (vem do cadastro do produto). Vazio = não abate o custo.
+    const v = parseDecimalBR(String(fd.get(`dval_${derivId}`) ?? ""), 5);
+    if (v !== null && (Number.isNaN(v) || v < 0)) throw new UserError(`Valor inválido para o derivado ${nome}.`);
+    if (q > 0) derivatives.push({ productId: derivId, quantity: q, unitValue: v });
+  }
+  return { number, productId: produto.id, date: new Date(data + "T00:00:00.000Z"), notes, items, derivatives };
 }
 
 const numeroRepetido = (e: unknown, number: string) => {
@@ -264,7 +436,15 @@ export async function criarOrdemProducao(fd: FormData) {
     const d = await lerOrdem(fd);
     try {
       await prisma.productionOrder.create({
-        data: { number: d.number, productId: d.productId, date: d.date, notes: d.notes, createdById: user.id, items: { create: d.items } },
+        data: {
+          number: d.number,
+          productId: d.productId,
+          date: d.date,
+          notes: d.notes,
+          createdById: user.id,
+          items: { create: d.items },
+          derivatives: { create: d.derivatives },
+        },
       });
     } catch (e) {
       throw numeroRepetido(e, d.number);
@@ -288,9 +468,10 @@ export async function atualizarOrdemProducao(fd: FormData) {
     try {
       await prisma.$transaction([
         prisma.productionOrderItem.deleteMany({ where: { productionOrderId: id } }),
+        prisma.productionOrderDerivative.deleteMany({ where: { productionOrderId: id } }),
         prisma.productionOrder.update({
           where: { id },
-          data: { number: d.number, productId: d.productId, date: d.date, notes: d.notes, items: { create: d.items } },
+          data: { number: d.number, productId: d.productId, date: d.date, notes: d.notes, items: { create: d.items }, derivatives: { create: d.derivatives } },
         }),
       ]);
     } catch (e) {
@@ -377,7 +558,7 @@ export async function atualizarCustosOrdem(ordemId: string): Promise<{ ok: true;
 export async function concluirOrdemProducao(fd: FormData) {
   const volta = voltar("/producao");
   await run(volta, volta, async () => {
-    await usuarioProducao();
+    const user = await usuarioProducao();
     const id = String(fd.get("id") ?? "");
     const kg = parseQtd(String(fd.get("producedKg") ?? ""));
     const pecasTxt = String(fd.get("producedPieces") ?? "").trim().replace(/\./g, "");
@@ -387,8 +568,14 @@ export async function concluirOrdemProducao(fd: FormData) {
     const atual = await prisma.productionOrder.findUnique({ where: { id } });
     if (!atual) throw new UserError("Ordem não encontrada.");
     if (atual.status === "CONCLUIDA") throw new UserError(`Ordem nº ${atual.number} já está concluída.`);
-    await prisma.productionOrder.update({ where: { id }, data: { status: "CONCLUIDA", producedKg: kg, producedPieces: pecas } });
-    return `Ordem nº ${atual.number} concluída.`;
+    await prisma.$transaction(async (tx) => {
+      // Só conclui se ainda estiver iniciada (evita entrada dupla no estoque com dois cliques/abas).
+      const r = await tx.productionOrder.updateMany({ where: { id, status: "INICIADA" }, data: { status: "CONCLUIDA", producedKg: kg, producedPieces: pecas } });
+      if (r.count === 0) throw new UserError(`Ordem nº ${atual.number} já está concluída.`);
+      // Estoque: entra o produto acabado, saem os insumos consumidos, entram os derivados.
+      await lancarEstoqueOrdem(tx, atual, kg, pecas, user.id);
+    });
+    return `Ordem nº ${atual.number} concluída. Estoque atualizado (produção, insumos e derivados).`;
   });
 }
 
@@ -400,11 +587,17 @@ export async function alterarStatusProducao(fd: FormData) {
     if (fd.get("status") === "CONCLUIDA") throw new UserError("Informe a quantidade produzida para concluir a ordem.");
     if (!podeReabrirProducao(user)) throw new UserError("Você não tem permissão para reabrir ordens de produção.");
     // Ao reabrir, a produção informada na conclusão (kg e peças) é excluída: precisa ser informada de novo ao concluir.
-    const o = await prisma.productionOrder.update({
-      where: { id: String(fd.get("id")) },
-      data: { status: "INICIADA", producedKg: null, producedPieces: null },
+    const id = String(fd.get("id"));
+    const { o, n } = await prisma.$transaction(async (tx) => {
+      const atual = await tx.productionOrder.findUnique({ where: { id } });
+      if (!atual) throw new UserError("Ordem não encontrada.");
+      const r = await tx.productionOrder.updateMany({ where: { id, status: "CONCLUIDA" }, data: { status: "INICIADA", producedKg: null, producedPieces: null } });
+      if (r.count === 0) throw new UserError(`Ordem nº ${atual.number} já está iniciada.`);
+      // Estorna o estoque movimentado na conclusão (volta a movimentar ao concluir de novo).
+      const n = await estornarEstoqueOrdem(tx, atual, user.id, `Estorno: ordem de produção nº ${atual.number} reaberta`);
+      return { o: atual, n };
     });
-    return `Ordem nº ${o.number} reaberta. Quantidade produzida e peças foram excluídas.`;
+    return `Ordem nº ${o.number} reaberta. Quantidade produzida e peças foram excluídas.${n ? " Movimentação de estoque estornada." : ""}`;
   });
 }
 
@@ -416,7 +609,11 @@ export async function excluirOrdemProducao(fd: FormData) {
     if (!o) throw new UserError("Ordem não encontrada.");
     if (o.status === "CONCLUIDA" && !podeExcluirProducaoConcluida(user))
       throw new UserError("Você não tem permissão para excluir ordens de produção concluídas.");
-    await prisma.productionOrder.delete({ where: { id: o.id } });
+    await prisma.$transaction(async (tx) => {
+      // Concluída: estorna o estoque movimentado (produção, insumos e derivados) antes de excluir.
+      if (o.status === "CONCLUIDA") await estornarEstoqueOrdem(tx, o, user.id, `Estorno: ordem de produção nº ${o.number} excluída`);
+      await tx.productionOrder.delete({ where: { id: o.id } });
+    });
     return `Ordem nº ${o.number} excluída.`;
   });
 }

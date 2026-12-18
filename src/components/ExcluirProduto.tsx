@@ -11,12 +11,13 @@ import { toast } from "@/components/Toast";
  * Botão "Excluir" de um produto acabado ou insumo (tela Produtos e insumos; só ADMIN): pede confirmação.
  * usos: ordens do produto acabado / ordens em que o insumo foi lançado. Com usos, a confirmação avisa o que
  * será apagado junto e exclui "mesmo assim". produtos: em quantos produtos acabados o insumo está configurado.
- * icone: botão só com ícone (tabela de insumos).
+ * icone: botão só com ícone (tabela de insumos). derivado: produto do tipo PRODUTO (lançado como derivado nas ordens).
  */
 export function ExcluirProduto({
   id,
   nome,
   insumo = false,
+  derivado = false,
   usos,
   produtos = 0,
   icone = false,
@@ -24,6 +25,7 @@ export function ExcluirProduto({
   id: string;
   nome: string;
   insumo?: boolean;
+  derivado?: boolean;
   usos: number;
   produtos?: number;
   icone?: boolean;
@@ -48,7 +50,7 @@ export function ExcluirProduto({
       </button>
       <ConfirmarDialog
         open={aberto}
-        title={`Excluir ${insumo ? "o insumo" : "o produto"} ${nome}?`}
+        title={`Excluir ${insumo ? "o insumo" : derivado ? "o produto derivado" : "o produto"} ${nome}?`}
         confirmLabel={temUso ? "Excluir mesmo assim" : "Sim, excluir"}
         confirmClassName="btn btn-danger"
         pending={pending}
@@ -65,9 +67,16 @@ export function ExcluirProduto({
       >
         {temUso && (
           <div className="mb-3 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
-            <p className="font-semibold">Atenção: {insumo ? `este insumo já foi lançado em ${ordens}.` : `este produto já tem ${ordens}.`}</p>
+            <p className="font-semibold">
+              Atenção: {insumo ? `este insumo já foi lançado em ${ordens}.` : derivado ? `este derivado já foi lançado em ${ordens}.` : `este produto já tem ${ordens}.`}
+            </p>
             <p className="mt-1">
-              {insumo ? (
+              {derivado ? (
+                <>
+                  Excluindo mesmo assim, o derivado será <strong>removido dessas ordens</strong> (quantidade e valor), o custo delas vai mudar e o
+                  estoque e as movimentações dele serão apagados.
+                </>
+              ) : insumo ? (
                 <>
                   Excluindo mesmo assim, o insumo será <strong>removido dessas ordens</strong> (quantidade e custo), e o custo de insumos e o custo
                   médio delas vão mudar.
@@ -82,7 +91,17 @@ export function ExcluirProduto({
             <p className="mt-1">Para manter o histórico, prefira desmarcar “Ativo” e inativar.</p>
           </div>
         )}
-        {insumo ? (
+        {derivado ? (
+          <p>
+            <strong className="text-red-700">A exclusão é definitiva:</strong> o produto derivado será apagado
+            {produtos > 0 && (
+              <>
+                {" "}e retirado da configuração de <strong>{produtos} {produtos === 1 ? "produto acabado" : "produtos acabados"}</strong>
+              </>
+            )}
+            .
+          </p>
+        ) : insumo ? (
           <p>
             <strong className="text-red-700">A exclusão é definitiva:</strong> o insumo será apagado
             {produtos > 0 && (

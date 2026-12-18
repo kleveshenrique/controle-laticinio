@@ -5,11 +5,11 @@ import { SubmitButton } from "@/components/SubmitButton";
 import { salvarProduto } from "@/app/producao-actions";
 import { CampoUnidade, type Unidade } from "@/components/CampoUnidade";
 
-/** custo: custo unitário do insumo no formato do campo ("2,35"; vazio = sem custo). */
-type Produto = { id: string; name: string; kind: "ACABADO" | "INSUMO"; unit: string; active: boolean; custo: string };
+/** custo: custo unitário do insumo / valor unitário do produto derivado, no formato do campo ("2,35"; vazio = sem valor). */
+type Produto = { id: string; name: string; kind: "ACABADO" | "INSUMO" | "PRODUTO"; unit: string; active: boolean; custo: string };
 
 const vazio = { id: "", name: "", kind: "ACABADO" as Produto["kind"], unit: "", active: true, custo: "" };
-const TIPO = { ACABADO: "Produto acabado", INSUMO: "Insumo" };
+const TIPO = { ACABADO: "Produto acabado", INSUMO: "Insumo", PRODUTO: "Produto (derivado)" };
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLocaleUpperCase("pt-BR");
 
 /**
@@ -31,7 +31,7 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
   // "*" lista todos os cadastros (ativos e inativos).
   const todos = !editando && termo === "*";
   const exato = !editando && !todos ? produtos.find((p) => p.name === termo) : undefined;
-  // A lista mostra só cadastros do tipo selecionado (Produto acabado ou Insumo).
+  // A lista mostra só cadastros do tipo selecionado (Produto acabado, Insumo ou Produto derivado).
   const doTipo = produtos.filter((p) => p.kind === f.kind);
   const parecidos = todos ? doTipo : !editando && termo.length >= 2 ? doTipo.filter((p) => p.name.includes(termo)).slice(0, 6) : [];
   const alterar = (p: Produto) => setF({ id: p.id, name: p.name, kind: p.kind, unit: p.unit, active: p.active, custo: p.custo });
@@ -68,7 +68,14 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
             <select id="np-tipo" name="kind" className="input" value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value as Produto["kind"] })}>
               <option value="ACABADO">{TIPO.ACABADO}</option>
               <option value="INSUMO">{TIPO.INSUMO}</option>
+              <option value="PRODUTO">{TIPO.PRODUTO}</option>
             </select>
+            {f.kind === "PRODUTO" && (
+              <p className="mt-1 text-xs text-muted">
+                Produto obtido junto na produção de um produto acabado (ex.: ricota do soro). Adicione-o como derivado no produto acabado; ao concluir a
+                ordem, a quantidade entra no estoque e o valor abate o custo da produção.
+              </p>
+            )}
           </div>
           <div className="relative">
             <label className="label" htmlFor="np-nome">Nome</label>
@@ -106,9 +113,9 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
               <input type="checkbox" name="active" checked={f.active} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Ativo
             </label>
           </div>
-          {f.kind === "INSUMO" && (
+          {f.kind !== "ACABADO" && (
             <div>
-              <label className="label" htmlFor="np-custo">Custo unitário (R${f.unit ? ` por ${f.unit}` : ""})</label>
+              <label className="label" htmlFor="np-custo">{f.kind === "INSUMO" ? "Custo" : "Valor"} unitário (R${f.unit ? ` por ${f.unit}` : ""})</label>
               <input
                 id="np-custo"
                 name="cost"
@@ -118,7 +125,11 @@ export function NovoProdutoModal({ produtos, unidades }: { produtos: Produto[]; 
                 value={f.custo}
                 onChange={(e) => setF({ ...f, custo: e.target.value })}
               />
-              <p className="mt-1 text-xs text-muted">Sugerido nas novas ordens de produção para calcular o custo dos insumos (até 5 casas decimais).</p>
+              <p className="mt-1 text-xs text-muted">
+                {f.kind === "INSUMO"
+                  ? "Sugerido nas novas ordens de produção para calcular o custo dos insumos (até 5 casas decimais)."
+                  : "Sugerido nas novas ordens de produção para abater o valor do derivado do custo da produção (até 5 casas decimais)."}
+              </p>
             </div>
           )}
           <div className="flex justify-end gap-2">

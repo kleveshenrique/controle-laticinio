@@ -8,6 +8,7 @@ import { ExcluirProduto } from "@/components/ExcluirProduto";
 /**
  * custo: para exibir ("R$ 2,35"; vazio = sem custo); custoCampo: para editar ("2,35").
  * usos: lançamentos em ordens de produção (com usos não pode excluir); produtos: em quantos produtos acabados está configurado.
+ * estoque: saldo em estoque já formatado (sem o campo, a coluna Estoque não aparece).
  */
 export type InsumoTabela = {
   id: string;
@@ -18,22 +19,37 @@ export type InsumoTabela = {
   custoCampo: string;
   usos: number;
   produtos: number;
+  estoque?: string;
 };
 
 /**
  * Tabela com todos os insumos cadastrados (nome, unidade e custo unitário).
  * Com `editavel`, clicar duas vezes no custo permite alterá-lo ali mesmo. Com `admin`, botão de excluir em cada insumo.
+ * Com `derivados`, lista os produtos derivados (valor unitário abatido da produção e estoque).
  */
-export function TabelaInsumos({ insumos, editavel, admin = false }: { insumos: InsumoTabela[]; editavel: boolean; admin?: boolean }) {
-  if (insumos.length === 0) return <p className="text-sm text-muted">Nenhum insumo cadastrado.</p>;
+export function TabelaInsumos({
+  insumos,
+  editavel,
+  admin = false,
+  derivados = false,
+}: {
+  insumos: InsumoTabela[];
+  editavel: boolean;
+  admin?: boolean;
+  derivados?: boolean;
+}) {
+  const comEstoque = insumos.some((i) => i.estoque !== undefined);
+  if (insumos.length === 0)
+    return <p className="text-sm text-muted">{derivados ? "Nenhum produto derivado cadastrado (tipo “Produto (derivado)” em “+ Produto”)." : "Nenhum insumo cadastrado."}</p>;
   return (
     <div className="card overflow-x-auto">
       <table className="w-full text-sm">
         <thead className="bg-paper">
           <tr>
-            <th className="th">Insumo</th>
+            <th className="th">{derivados ? "Produto" : "Insumo"}</th>
             <th className="th w-24">Unidade</th>
-            <th className="th w-56 text-right">Custo unitário</th>
+            <th className="th w-56 text-right">{derivados ? "Valor unitário" : "Custo unitário"}</th>
+            {comEstoque && <th className="th w-40 text-right">Estoque</th>}
             {admin && <th className="th w-12"><span className="sr-only">Excluir</span></th>}
           </tr>
         </thead>
@@ -43,12 +59,17 @@ export function TabelaInsumos({ insumos, editavel, admin = false }: { insumos: I
               <td className={`td ${i.active ? "" : "text-muted line-through"}`} title={i.active ? undefined : "Inativo"}>{i.name}</td>
               <td className="td text-muted">{i.unit}</td>
               <td className="td text-right tabular-nums">
-                {editavel ? <CustoEditavel insumo={i} /> : i.custo || <span className="text-muted">—</span>}
+                {editavel ? <CustoEditavel insumo={i} derivado={derivados} /> : i.custo || <span className="text-muted">—</span>}
                 <span className="text-xs text-muted"> /{i.unit}</span>
               </td>
+              {comEstoque && (
+                <td className={`td text-right tabular-nums ${i.estoque?.startsWith("-") ? "text-red-700" : ""}`}>
+                  {i.estoque} <span className="text-xs text-muted">{i.unit}</span>
+                </td>
+              )}
               {admin && (
                 <td className="td text-right">
-                  <ExcluirProduto id={i.id} nome={i.name} insumo usos={i.usos} produtos={i.produtos} icone />
+                  <ExcluirProduto id={i.id} nome={i.name} insumo={!derivados} derivado={derivados} usos={i.usos} produtos={i.produtos} icone />
                 </td>
               )}
             </tr>
@@ -60,7 +81,7 @@ export function TabelaInsumos({ insumos, editavel, admin = false }: { insumos: I
 }
 
 /** Custo: com duplo clique vira campo; Enter ou sair do campo salva, Esc cancela. Vazio = sem custo. */
-function CustoEditavel({ insumo }: { insumo: InsumoTabela }) {
+function CustoEditavel({ insumo, derivado = false }: { insumo: InsumoTabela; derivado?: boolean }) {
   const router = useRouter();
   const [exibir, setExibir] = useState(insumo.custo);
   const [campoSalvo, setCampoSalvo] = useState(insumo.custoCampo);
@@ -117,7 +138,7 @@ function CustoEditavel({ insumo }: { insumo: InsumoTabela }) {
       <button
         type="button"
         className="select-none rounded px-1 tabular-nums underline decoration-dotted underline-offset-4 hover:bg-brand-50"
-        title="Clique duas vezes para alterar o custo"
+        title={`Clique duas vezes para alterar o ${derivado ? "valor" : "custo"}`}
         onDoubleClick={abrir}
       >
         {exibir || <span className="text-muted">—</span>}
@@ -141,7 +162,7 @@ function CustoEditavel({ insumo }: { insumo: InsumoTabela }) {
           value={valor}
           autoFocus
           disabled={salvando}
-          aria-label={`Custo unitário de ${insumo.name}`}
+          aria-label={`${derivado ? "Valor" : "Custo"} unitário de ${insumo.name}`}
           aria-invalid={!!erro}
           onFocus={(e) => e.currentTarget.select()}
           onChange={(e) => setValor(e.target.value)}

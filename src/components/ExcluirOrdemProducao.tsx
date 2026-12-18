@@ -32,6 +32,7 @@ export function ExcluirOrdemProducao({ id, numero, produto }: { id: string; nume
           <strong className="text-red-700">A exclusão é definitiva:</strong> a ordem concluída, a quantidade produzida e os insumos lançados serão
           apagados e não poderão ser recuperados.
         </p>
+        <p className="mt-2 text-muted">O estoque movimentado na conclusão (produção, insumos e derivados) será estornado.</p>
       </ConfirmarDialog>
     </>
   );
